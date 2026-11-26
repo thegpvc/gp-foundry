@@ -20,6 +20,7 @@ fragments are skipped; only `role-file` is mandatory.
 |---|------------------------|-------------------------------|---------------------------------------------------|
 | 1 | Role                   | `role-file`                   | Required. Who the agent is (a `roles/*.md` file). |
 | 2 | Prompt override        | `prompt-override-file` (opt)  | Task-specific instructions.                       |
+| 2b | Review instructions   | `review-md-file` (opt)        | The repo's `REVIEW.md`, resolved from the base ref by agent-context (every `pr-review` lane, unless `review_md=false`). |
 | 3 | Conventions            | `conventions` (opt, inline)   | Repo guardrails, typically from the config JSON.  |
 | 4 | Scope                  | `scope-path` (opt file)       | Path/boundary config. Default `.github/agents/scope.yaml`. |
 | 5 | Context                | `context-file` (opt)          | Runtime payload (issue body, PR diff, review…).   |
@@ -33,6 +34,7 @@ Rationale: the agent reads *who it is* and *what to do* before it reads the
 |---------------------------|----------|-------------------------------|-------------|
 | `role-file`               | yes      | —                             | Path to the role / job-description markdown file. |
 | `prompt-override-file`    | no       | `""`                          | Optional task-specific prompt appended after the role. |
+| `review-md-file`          | no       | `""`                          | Optional `REVIEW.md` prompt section (agent-context's `review-md-file` output), appended after the role and the prompt override. |
 | `context-file`            | no       | `""`                          | Optional runtime context file, appended last. |
 | `conventions`             | no       | `""`                          | Inline conventions/guardrails string (from config JSON). |
 | `scope-path`              | no       | `.github/agents/scope.yaml`   | Scope config file, included verbatim if it exists. |

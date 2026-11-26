@@ -1768,7 +1768,8 @@ describe("harness files come from the base ref, not the PR head", () => {
     expect(h.ref).toBe("${{ github.event.pull_request.base.ref }}");
     expect(h.path).toBe(".gp-foundry/harness");
     expect(h["fetch-depth"]).toBe(1);
-    expect(h["sparse-checkout"].split("\n").sort()).toEqual([".github/agent-setup", ".github/agents"]);
+    // (.claude/skills: a review lane also reads REVIEW.md, which may include skills.)
+    expect(h["sparse-checkout"].split("\n").sort()).toEqual([".claude/skills", ".github/agent-setup", ".github/agents"]);
     expect(h["persist-credentials"]).toBe(false);
     // The PR head is still what the agent works in.
     expect(stepNamed(j, "Checkout").with.ref).toBe("${{ github.event.pull_request.head.sha }}");
@@ -1788,6 +1789,7 @@ describe("harness files come from the base ref, not the PR head", () => {
     const j = job(dot);
     expect(stepNamed(j, "Run agent").with["prompt-override-file"]).toBe(".gp-foundry/harness/.github/prompts/review.md");
     expect(stepNamed(j, "Checkout harness files (base ref)").with["sparse-checkout"].split("\n").sort()).toEqual([
+      ".claude/skills",
       ".github/agent-setup",
       ".github/agents",
       ".github/prompts",

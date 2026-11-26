@@ -502,6 +502,19 @@ export function validate(ir: Harness, deps: ValidateDeps = {}): Diagnostic[] {
         bad("node.repo-guides-unsupported", `repo_guides= on '${n.id}' (type ${n.type}) does not apply — this node runs no agent`);
       }
     }
+    if (n.attrs.review_md !== undefined) {
+      if (typeof n.attrs.review_md !== "boolean") {
+        bad("node.bad-review-md", `review_md= on '${n.id}' must be true or false, got ${JSON.stringify(n.attrs.review_md)}`);
+      } else if (n.type !== "pr-review") {
+        bad("node.review-md-unsupported", `review_md= on '${n.id}' (type ${n.type}) does not apply — only a pr-review lane reads REVIEW.md`);
+      } else if (n.attrs.review_md && n.attrs.harness_ref === "head") {
+        bad(
+          "node.review-md-needs-base",
+          `review_md=true on '${n.id}' with harness_ref="head": REVIEW.md is read from the base ref's checkout only, so a pull request cannot rewrite the instructions it is reviewed under`,
+          "drop harness_ref=\"head\"",
+        );
+      }
+    }
     if (n.attrs.cancel_in_progress !== undefined) {
       if (typeof n.attrs.cancel_in_progress !== "boolean") {
         diags.push({

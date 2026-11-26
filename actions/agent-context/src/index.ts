@@ -4,6 +4,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { fetchContext } from "./fetchers.js";
+import { reviewMdSection } from "./review-md.js";
 import {
   formatContext,
   TRUSTED_FRAMINGS,
@@ -117,6 +118,18 @@ async function run(): Promise<void> {
     const outPath = join(runnerTemp, "agent-context.txt");
     writeFileSync(outPath, formatted);
     core.setOutput("context-file", outPath);
+    // review-md-dir (review_md=true): the base ref's REVIEW.md as a prompt section.
+    // No output when there is nothing to append, so run-agent adds nothing.
+    const reviewMdDir = core.getInput("review-md-dir");
+    if (reviewMdDir) {
+      const { section, warnings } = reviewMdSection(reviewMdDir);
+      for (const warning of warnings) core.warning(`agent-context: ${warning}`);
+      if (section) {
+        const reviewPath = join(runnerTemp, "agent-review-md.txt");
+        writeFileSync(reviewPath, section);
+        core.setOutput("review-md-file", reviewPath);
+      }
+    }
     core.info(
       `Context written to ${outPath} (${Buffer.byteLength(formatted, "utf8")} bytes)` +
         (baseBranch ? ` [base: ${baseBranch}]` : "")

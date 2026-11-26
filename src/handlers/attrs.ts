@@ -25,7 +25,7 @@ export const KNOWN_NODE_ATTRS: ReadonlySet<string> = new Set([
   "permissions", "on_complete_label", "cancel_in_progress", "checkout",
   "title", "harness_ref", "persist_credentials", "repo_guides", "runs_on", "opt_in_label",
   "mode", "merge", "check_name", "requires_review", "post", "post_marker", "quiet_verdicts", "verdict_check", "no_changes_comment", "comment_target", "dispatch",
-  "hold_on_review_requests", "explain_on", "bot_schedule", "merge_bots",
+  "hold_on_review_requests", "explain_on", "bot_schedule", "merge_bots", "review_md",
 ]);
 
 /** Every attribute an edge may carry. */

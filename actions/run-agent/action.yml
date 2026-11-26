@@ -18,6 +18,13 @@ inputs:
       this invocation.
     required: false
     default: ""
+  review-md-file:
+    description: >-
+      Optional path to the repository's review instructions (REVIEW.md, as
+      resolved by agent-context from the base ref), appended after the role and
+      the prompt override. Skipped when empty or missing.
+    required: false
+    default: ""
   context-file:
     description: >-
       Optional path to a file holding the runtime context (issue body, PR diff,
@@ -153,6 +160,7 @@ runs:
       env:
         ROLE_FILE: ${{ inputs.role-file }}
         PROMPT_OVERRIDE_FILE: ${{ inputs.prompt-override-file }}
+        REVIEW_MD_FILE: ${{ inputs.review-md-file }}
         CONTEXT_FILE: ${{ inputs.context-file }}
         CONVENTIONS: ${{ inputs.conventions }}
         COMMS_FILE: ${{ inputs.comms-file }}
@@ -167,6 +175,7 @@ runs:
         # Prompt is assembled in a fixed, documented order:
         #   1. role-file            (required — who the agent is)
         #   2. prompt-override-file (optional — the task instructions)
+        #      + review-md-file    (optional — the repo's REVIEW.md, from the base ref)
         #   3. conventions          (optional — repo guardrails from config)
         #      + the communication guide, and where working files go
         #   4. scope-path           (optional — path/boundary config)
@@ -190,6 +199,12 @@ runs:
         # 2. prompt override
         if [ -n "$PROMPT_OVERRIDE_FILE" ] && [ -f "$PROMPT_OVERRIDE_FILE" ]; then
           cat "$PROMPT_OVERRIDE_FILE" >> "$PROMPT_FILE"
+          printf '\n\n' >> "$PROMPT_FILE"
+        fi
+
+        # 2b. the repository's review instructions (REVIEW.md)
+        if [ -n "${REVIEW_MD_FILE:-}" ] && [ -f "$REVIEW_MD_FILE" ]; then
+          cat "$REVIEW_MD_FILE" >> "$PROMPT_FILE"
           printf '\n\n' >> "$PROMPT_FILE"
         fi
 
