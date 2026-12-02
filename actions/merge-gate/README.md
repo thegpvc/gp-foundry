@@ -390,7 +390,7 @@ verdict on a head is the newest of:
   (`**Verdict:** <WORD>`), at `submitted_at`; and
 - its verdict check runs (`GET /repos/{o}/{r}/commits/{head}/check-runs?check_name=<name>&filter=all`)
   with `app.slug` = the harness App, `status` = `completed` and `output.title` =
-  `Verdict: <WORD>`, at `completed_at`. `external_id` is `gp-foundry:verdict:<node>:<sha>`;
+  `Verdict: <WORD>`, at `completed_at`. `external_id` is `gp-foundry:verdict:<node>:<sha>` (followed by `:diff:<diff hash>` when the lane has `carry_verdicts=true`; read it as a prefix);
   `output.summary` is the review body without the verdict line.
 
 Filter by the app slug: anyone with a token that can write checks can create a run with

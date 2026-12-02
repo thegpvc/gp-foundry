@@ -432,7 +432,7 @@ export function noChangesCommentOf(node: HarnessNode): { body: string; target: "
  *
  * The check: name `verdict_check=` (default `gp-foundry/verdict (<node>)`),
  * conclusion `success`, title `Verdict: <WORD>`, summary the review's body
- * without its verdict line, external_id `gp-foundry:verdict:<node>:<sha>`.
+ * without its verdict line, external_id `gp-foundry:verdict:<node>:<sha>` (with carry_verdicts=, followed by `:diff:<diff hash>`).
  * Only a check whose app is the harness App counts as a verdict (the App's slug
  * is identity.bot_login without `[bot]`).
  *
