@@ -731,7 +731,8 @@ function emitMergeGate(ctx: EmitContext): WorkflowJobFragment {
     jobId: node.id,
     name: node.id,
     // `checks: read` is what makes GITHUB_TOKEN able to read the CI rollup above.
-    permissions: { contents: "write", "pull-requests": "write", issues: "write", checks: "read" },
+    // (`actions: read`, only with lane-checks: which workflow a lane-named job belongs to.)
+    permissions: { contents: "write", "pull-requests": "write", issues: "write", checks: "read", ...(eventStartedSweeps(ctx).length ? { actions: "read" as const } : {}) },
     timeoutMinutes: timeoutOf(node, 10),
     steps,
   };
@@ -780,16 +781,21 @@ export function cronPeriodSeconds(cron: string): number {
 }
 
 /** quiet_verdicts= anywhere in the graph: the checks the gate reads as verdicts. Off: nothing. */
+/** The sweeps a pull_request event starts: their jobs sit on PR heads as check runs. */
+function eventStartedSweeps(ctx: EmitContext): HarnessNode[] {
+  return (ctx.nodes ?? []).filter((n) => sweepStartEventsOf(n, (ctx.edges ?? []).filter((e) => e.to === n.id)).length > 0);
+}
+
 function verdictCheckInputs(ctx: EmitContext): Record<string, string> {
   const v = verdictChecksOf(ctx.nodes ?? [], ctx.config);
   // The jobs of every sweep an event starts sit on the PR's head as check runs:
   // they are the pipeline, not the PR's CI, and the gate leaves them out.
-  const lanes = (ctx.nodes ?? [])
-    .filter((n) => sweepStartEventsOf(n, (ctx.edges ?? []).filter((e) => e.to === n.id)).length > 0)
-    .flatMap((n) => [...sweepOwnJobNames(n), `${sweepJobNamePrefix(n)}*`]);
+  const started = eventStartedSweeps(ctx);
+  const lanes = started.flatMap((n) => [...sweepOwnJobNames(n), `${sweepJobNamePrefix(n)}*`]);
   return {
     ...(v ? { "verdict-checks": v.checks.join("\n"), "verdict-app": v.app } : {}),
-    ...(lanes.length ? { "lane-checks": lanes.join("\n") } : {}),
+    // …and only as jobs of those lanes' own workflow files: a CI job may share a name.
+    ...(lanes.length ? { "lane-checks": lanes.join("\n"), "lane-workflows": started.map((n) => `.github/workflows/${n.id}.yml`).join("\n") } : {}),
   };
 }
 
@@ -968,7 +974,7 @@ function emitEvaluateGate(ctx: EmitContext, requiredChecks: string[]): WorkflowJ
   return {
     jobId: node.id,
     name: node.id,
-    permissions: { contents: "read", "pull-requests": "read", checks: "write" },
+    permissions: { contents: "read", "pull-requests": "read", checks: "write", ...(eventStartedSweeps(ctx).length ? { actions: "read" as const } : {}) },
     timeoutMinutes: timeoutOf(node, 10),
     steps: [
       checkout,

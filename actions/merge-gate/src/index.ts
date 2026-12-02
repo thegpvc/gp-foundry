@@ -77,6 +77,8 @@ interface PolicyFile extends MergePolicy, VerdictTrustPolicy {
   verdictApp?: string;
   /** From the `lane-checks` input: the harness's own lane jobs on a head, which are not CI (see withoutLaneRuns). */
   laneChecks?: string[];
+  /** From the `lane-workflows` input: the workflow files those jobs belong to. */
+  laneWorkflows?: string[];
   /** From the `rereview-label` input: the label that asks for a fresh review and verdict. */
   rereviewLabel?: string;
   /** From the `verdicts` input (not the policy file): the words the default markers are built from. */
@@ -213,16 +215,52 @@ export function isOwnGateRun(c: Parameters<typeof classifyGateRun>[0], self: Gat
  * An entry is an exact job name, or a prefix ending in `*` (the lane's matrix
  * jobs). Only GitHub Actions check runs qualify: a job is always written by the
  * `github-actions` app, so another app's check of the same name is left in.
+ *
+ * A name is not enough: a CI job may be called `approver #99 integration tests`.
+ * So, as for the gate's own job (withoutGateRuns), a run named like a lane's is
+ * dropped only once its workflow run turns out to be of one of the lanes' own
+ * workflow files (`lane-workflows`; one read per workflow run, cached). A
+ * same-named job of any other workflow stays in the rollup — and so does one
+ * whose workflow cannot be read: real CI is never dropped on a guess. (Without
+ * `lane-workflows`, a hand-written setup, the name decides.)
  */
-export function withoutLaneRuns<T extends { name?: string | null; app?: { slug?: string | null } | null }>(runs: T[], laneChecks: string[] | undefined): T[] {
+export async function withoutLaneRuns<T extends { name?: string | null; app?: { slug?: string | null } | null; details_url?: string | null; html_url?: string | null }>(
+  runs: T[],
+  laneChecks: string[] | undefined,
+  laneWorkflows?: string[],
+  actionsOctokit?: Octokit,
+  owner?: string,
+  repo?: string,
+): Promise<T[]> {
   if (!laneChecks?.length) return runs;
   const exact = new Set(laneChecks.filter((n) => !n.endsWith("*")));
   const prefixes = laneChecks.filter((n) => n.endsWith("*")).map((n) => n.slice(0, -1));
-  return runs.filter((c) => {
-    if (c.app?.slug !== CHECK_APP) return true;
+  const workflows = new Set(laneWorkflows ?? []);
+  const kept: T[] = [];
+  for (const c of runs) {
     const name = c.name ?? "";
-    return !(exact.has(name) || prefixes.some((p) => name.startsWith(p)));
-  });
+    const named = c.app?.slug === CHECK_APP && (exact.has(name) || prefixes.some((p) => name.startsWith(p)));
+    if (!named) {
+      kept.push(c);
+      continue;
+    }
+    if (!workflows.size) continue;
+    const runId = actionsRunId(c);
+    let path: string | null | undefined = runId ? workflowOfRun.get(runId) : null;
+    if (runId && path === undefined && actionsOctokit && owner && repo) {
+      try {
+        const { data } = await actionsOctokit.rest.actions.getWorkflowRun({ owner, repo, run_id: Number(runId) });
+        path = data.path ?? null;
+        workflowOfRun.set(runId, path);
+      } catch (e) {
+        core.warning(`could not tell whether \`${name}\` (run ${runId}) is one of the harness's lane jobs — counting it as CI: ${(e as Error).message}`);
+        path = null;
+      }
+    }
+    if (workflows.has((path ?? "").replace(/@.*$/, ""))) continue;
+    kept.push(c);
+  }
+  return kept;
 }
 
 /** Workflow file per workflow run id, for the life of this action run. */
@@ -545,7 +583,7 @@ export async function gatherFacts(
   checkRunsRaw = await withoutGateRuns(checkRunsRaw, self, self?.actionsOctokit ?? checksOctokit, owner, repo);
   // Nor are the jobs of a verdict sweep an event started (`lane-checks`): they sit
   // on the PR's head while the lane decides it, and after.
-  checkRunsRaw = withoutLaneRuns(checkRunsRaw, policy.laneChecks);
+  checkRunsRaw = await withoutLaneRuns(checkRunsRaw, policy.laneChecks, policy.laneWorkflows, self?.actionsOctokit ?? checksOctokit, owner, repo);
   // Superseded attempts are history: judge only the newest attempt of each check, in
   // both the rollup and the requiredChecks gate below.
   checkRunsRaw = latestAttemptPerCheck(checkRunsRaw);
@@ -1571,6 +1609,8 @@ export async function run(): Promise<void> {
     }
     const laneChecksInput = core.getInput("lane-checks");
     if (laneChecksInput.trim()) policy.laneChecks = laneChecksInput.split(/\n/).filter((s) => s.trim());
+    const laneWorkflowsInput = core.getInput("lane-workflows").trim();
+    if (laneWorkflowsInput) policy.laneWorkflows = laneWorkflowsInput.split(/\n/).map((s) => s.trim()).filter(Boolean);
     const rereviewInput = core.getInput("rereview-label").trim();
     if (rereviewInput) policy.rereviewLabel = rereviewInput;
     const verdictsInput = core.getInput("verdicts").trim();

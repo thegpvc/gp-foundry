@@ -690,7 +690,8 @@ export const WAIT_FOR_SECONDS = 900;
  * file: a sweep reads check runs), with gates=' `?N`: the seconds a check may
  * take to APPEAR before the sweep stops waiting for it, counted from the PR's
  * last change (default 90, as for gates=). `name@app-slug` counts only a run
- * that app wrote; an unpinned name is satisfied by a run from ANY app, which
+ * that app wrote (a trailing `@slug` with no space before it; `@@` is a literal
+ * `@`, for a name that would otherwise read as a pin); an unpinned name is satisfied by a run from ANY app, which
  * includes a job of that name a pull request adds to its own workflows.
  * Throws on a malformed value.
  */
@@ -703,12 +704,15 @@ export function parseWaitFor(node: HarnessNode): WaitForSpec[] {
   for (const entry of raw.split(",").map((s) => s.trim()).filter(Boolean)) {
     const [rawName, ...options] = entry.split("?");
     // `<name>@<app-slug>` pins who wrote the check, as the merge policy's required_checks does.
+    // Check names contain `@` too (`build (node@20)`, `test @ ubuntu`), so the pin is
+    // only a TRAILING `@<slug>`: a valid app slug to the end of the entry, with no
+    // whitespace and no second `@` before it. Any other `@` is part of the name. A
+    // name that itself ends that way is written with the `@` doubled (`lint@@v2`).
     const full = rawName!.trim();
-    const at = full.lastIndexOf("@");
-    const name = at > 0 ? full.slice(0, at).trim() : full;
-    const app = at > 0 ? full.slice(at + 1).trim() : undefined;
+    const pin = /^(.*[^\s@])@([A-Za-z0-9][A-Za-z0-9-]*)$/.exec(full);
+    const name = (pin ? pin[1]! : full).replace(/@@/g, "@");
+    const app = pin ? pin[2]! : undefined;
     if (!name) throw new Error(`${where} entry '${entry}' names no check`);
-    if (app !== undefined && !/^[A-Za-z0-9][A-Za-z0-9-]*$/.test(app)) throw new Error(`${where} entry '${entry}': '${app}' is not an app slug (e.g. "${name}@github-actions")`);
     // One line of printable text: it is compared against check-run names in a script's env.
     if (/[\u0000-\u001f\u007f]/.test(name)) throw new Error(`${where} entry '${entry}' is not a single-line check-run name`);
     if (/\.ya?ml$/i.test(name)) {

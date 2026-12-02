@@ -274,7 +274,7 @@ const POLICY = {
 let run = 0;
 function tick(
   w: World,
-  opts: { prNumber?: number; budgetSeconds?: number; merge?: "off" | "agent-only"; rotation?: number; rollout?: { skipLabel?: string; authors?: string[] }; rereview?: boolean; quiet?: boolean; scan?: boolean; lanes?: string[]; self?: { runId?: string; jobCheckName?: string }; waiting?: { title: string; sha: string } } = {},
+  opts: { prNumber?: number; budgetSeconds?: number; merge?: "off" | "agent-only"; rotation?: number; rollout?: { skipLabel?: string; authors?: string[] }; rereview?: boolean; quiet?: boolean; scan?: boolean; lanes?: string[]; laneWorkflows?: string[]; self?: { runId?: string; jobCheckName?: string }; waiting?: { title: string; sha: string } } = {},
 ) {
   const o = w.octokit();
   const before = w.total();
@@ -283,7 +283,7 @@ function tick(
     checksOctokit: o,
     owner: "o",
     repo: "r",
-    policy: { ...POLICY, ...(opts.rereview ? { rereviewLabel: "re-review" } : {}), ...(opts.quiet ? { verdictChecks: [QUIET_CHECK], verdictApp: QUIET_APP } : {}), ...(opts.lanes ? { laneChecks: opts.lanes } : {}) },
+    policy: { ...POLICY, ...(opts.rereview ? { rereviewLabel: "re-review" } : {}), ...(opts.quiet ? { verdictChecks: [QUIET_CHECK], verdictApp: QUIET_APP } : {}), ...(opts.lanes ? { laneChecks: opts.lanes } : {}), ...(opts.laneWorkflows ? { laneWorkflows: opts.laneWorkflows } : {}) },
     checkName: CHECK,
     checkApp: APP,
     baseBranch: "main",
@@ -867,6 +867,35 @@ describe("lane-checks: the jobs of an event-started verdict sweep on the head ar
     held.prs.get(1)!.extra = w.prs.get(1)!.extra;
     await tick(held, { prNumber: 1, lanes: LANES });
     expect(current(held, 1, "success")).toBe(false);
+  });
+
+  it("a CI job that merely shares a lane's name stays in the rollup: only a job of the lane's own workflow is left out", async () => {
+    const LANE_WF = ".github/workflows/approver.yml";
+    const url = (run: number) => `https://github.com/o/r/actions/runs/${run}/job/1`;
+    const world = (extra: any[]) => {
+      const w = new World();
+      w.add({ number: 1, reviewed: true, verdict: "APPROVE" });
+      w.prs.get(1)!.extra = extra;
+      w.workflowOf = { "97001": LANE_WF, "97002": ".github/workflows/ci.yml", "97003": `${LANE_WF}@refs/pull/1/merge` };
+      return w;
+    };
+    // A failing CI job whose name starts like the lane's matrix job: it holds the head.
+    const ci = world([{ ...job("approver #99 integration tests", "completed", "failure"), details_url: url(97002) }]);
+    await tick(ci, { prNumber: 1, lanes: LANES, laneWorkflows: [LANE_WF] });
+    expect(current(ci, 1, "success")).toBe(false);
+    // The lane's own cancelled job (its workflow run is the lane's file, with or without a ref) does not.
+    const own = world([{ ...job("approver #1", "completed", "cancelled"), details_url: url(97001) }, { ...job("approver mark", "queued", null), details_url: url(97003) }]);
+    await tick(own, { prNumber: 1, lanes: LANES, laneWorkflows: [LANE_WF] });
+    expect(current(own, 1, "success")).toBe(true);
+    // One read per workflow run.
+    expect(own.calls["actions.getWorkflowRun"]).toBe(2);
+    // A lane-named job whose workflow cannot be told (no run URL, or the read fails) counts as CI.
+    const unknown = world([{ ...job("approver #1", "completed", "cancelled"), details_url: url(97999) }]);
+    await tick(unknown, { prNumber: 1, lanes: LANES, laneWorkflows: [LANE_WF] });
+    expect(current(unknown, 1, "success")).toBe(false);
+    const noUrl = world([job("approver #1", "completed", "cancelled")]);
+    await tick(noUrl, { prNumber: 1, lanes: LANES, laneWorkflows: [LANE_WF] });
+    expect(current(noUrl, 1, "success")).toBe(false);
   });
 
   it("real CI still counts, and so does a check of a lane's name that another app wrote", async () => {

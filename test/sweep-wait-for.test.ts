@@ -104,7 +104,21 @@ describe("parsing", () => {
       { name: "lint / eslint", graceSeconds: 300 },
     ]);
     expect(parseWaitFor(node("review-bot@Review-App?300, lint"))).toEqual([{ name: "review-bot", graceSeconds: 300, app: "review-app" }, { name: "lint", graceSeconds: 90 }]);
-    expect(() => parseWaitFor(node("review-bot@not an app"))).toThrow(/not an app slug/);
+  });
+  it("an `@` is a pin only as a trailing @<app-slug>; anywhere else it is part of the check's name", () => {
+    const one = (v: string) => parseWaitFor(node(v))[0];
+    expect(one("build (node@20)")).toEqual({ name: "build (node@20)", graceSeconds: 90 });
+    expect(one("test @ ubuntu")).toEqual({ name: "test @ ubuntu", graceSeconds: 90 });
+    expect(one("test @ubuntu")).toEqual({ name: "test @ubuntu", graceSeconds: 90 });
+    expect(one("review-bot@not an app")).toEqual({ name: "review-bot@not an app", graceSeconds: 90 });
+    expect(one("build (node@20)?120")).toEqual({ name: "build (node@20)", graceSeconds: 120 });
+    // A pin on a name that has its own @.
+    expect(one("build (node@20)@github-actions")).toEqual({ name: "build (node@20)", graceSeconds: 90, app: "github-actions" });
+    // The one ambiguous shape, a name that ends "@<slug>": double the @ to keep it a name.
+    expect(one("lint@v2")).toEqual({ name: "lint", graceSeconds: 90, app: "v2" });
+    expect(one("lint@@v2")).toEqual({ name: "lint@v2", graceSeconds: 90 });
+    expect(one("lint@@v2@github-actions?60")).toEqual({ name: "lint@v2", graceSeconds: 60, app: "github-actions" });
+    expect(() => parseWaitFor(node("@github-actions"))).not.toThrow(); // a check literally named "@github-actions"
   });
   it("rejects what a sweep cannot wait on", () => {
     expect(() => parseWaitFor(node(""))).toThrow(/non-empty/);
@@ -198,6 +212,13 @@ describe("the scheduled sweep", () => {
     expect(numbers(runSelect(s, [pr(1, 120)], head(1, [forged, real("completed")])))).toEqual([1]);
     // Unpinned, any app's run of that name satisfies it (documented).
     expect(numbers(runSelect(step(), [pr(1, 120)], head(1, [forged, run("lint")])))).toEqual([1]);
+  });
+
+  it("a name with an @ in it is matched whole, in the script too", () => {
+    const s = selectStep(dot({ approver: 'wait_for="build (node@20), test @ ubuntu"' }));
+    expect(s.env.WAIT_FOR).toBe("90 - build (node@20)\n90 - test @ ubuntu");
+    expect(numbers(runSelect(s, [pr(1, 10)], head(1, [run("build (node@20)"), run("test @ ubuntu")])))).toEqual([1]);
+    expect(numbers(runSelect(s, [pr(1, 10)], head(1, [run("build (node@20)")])))).toEqual([]);
   });
 
   it("fails closed: check runs that cannot be read leave the head for the next sweep", () => {

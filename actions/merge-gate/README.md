@@ -178,7 +178,10 @@ passes their names (`<node> select`, `rules`, `carry`, `mark`, `explain`, and th
 and the required-checks test in every state — in progress (the lane wakes the gate from
 inside its own job), cancelled or failed (a superseded run stays on the head), and
 successful (they are not CI having passed: a head with no other check stays "unknown").
-Only runs the `github-actions` app wrote are left out.
+Only runs the `github-actions` app wrote are left out, and only when their workflow run is of
+one of those lanes' own workflow files (`lane-workflows`, one read per run): a CI job that
+merely shares a name — `approver #99 integration tests` — still counts, as does a run whose
+workflow cannot be read.
 
 CI finishing has one supported event, for workflows GitHub Actions runs: with
 `recheck_on="CI, Lint"` on the gate node, the workflow also starts on `workflow_run`
