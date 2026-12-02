@@ -64,6 +64,33 @@ const EARLIER_HEADS_QUERY =
 
 export function emitSweepCarry(ctx: EmitContext): WorkflowJobFragment | undefined {
   const node = ctx.node;
+/**
+ * The diff, normalized for hashing, one file section (`diff --git …`) at a time.
+ *
+ * A section WITH hunks: its `index <old>..<new>` line is dropped and each hunk
+ * header reduced to `@@`; the context, added and removed lines are the content.
+ * A section WITHOUT hunks — a binary file, a file a `.gitattributes` marks
+ * `-diff`, an empty file — shows no content at all, so its index line is kept
+ * as `index ..<new blob>`: the post-image blob id is then the only thing that
+ * says what the file holds, and replacing the bytes changes the hash. (A pure
+ * rename or a mode-only change has no index line and no hunks: its header lines
+ * are its whole content.) No single quote: it is spliced into a quoted awk program.
+ */
+export const DIFF_NORMALIZE_AWK = [
+  `function flush(   i, l) {`,
+  `  for (i = 1; i <= n; i++) {`,
+  `    l = buf[i]`,
+  `    if (hunks) { if (l ~ /^index [0-9a-f]+\\.\\.[0-9a-f]+/) continue; if (l ~ /^@@ -[0-9,]+ \\+[0-9,]+ @@/) l = "@@" }`,
+  `    else if (l ~ /^index [0-9a-f]+\\.\\.[0-9a-f]+/) sub(/^index [0-9a-f]+\\.\\./, "index ..", l)`,
+  `    print l`,
+  `  }`,
+  `  n = 0; hunks = 0`,
+  `}`,
+  `/^diff --git / { flush() }`,
+  `{ buf[++n] = $0; if ($0 ~ /^@@ /) hunks = 1 }`,
+  `END { flush() }`,
+].join("\n");
+
   if (!carriesVerdicts(node, ctx.config)) return undefined;
   const input = carryInputJobId(node, ctx.nodes ?? []);
   const quiet = quietVerdictsOf(node, ctx.config);
@@ -135,8 +162,10 @@ export function emitSweepCarry(ctx: EmitContext): WorkflowJobFragment | undefine
         `  if ! DIFF=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BASE_SHA...$SHA" -H "Accept: application/vnd.github.diff" 2> /dev/null) || [ -z "$DIFF" ]; then`,
         `    echo "#$NUM: could not read the diff (unreadable, empty or too large) — left to the agent"; keep ""; continue`,
         `  fi`,
-        `  # Blob ids, hunk positions and hunk headings are dropped; the base branch's name is counted.`,
-        `  HASH=$({ printf '%s\\n' "$BASE_REF"; printf '%s\\n' "$DIFF" | sed -E -e '/^index [0-9a-f]+\\.\\.[0-9a-f]+/d' -e 's/^@@ -[0-9,]+ \\+[0-9,]+ @@.*$/@@/'; } | sha256sum | cut -d' ' -f1)`,
+        `  # Per file: with hunks, blob ids, hunk positions and headings are dropped (the`,
+        `  # lines are the content). Without hunks (binary, no-diff) the new blob id stays:`,
+        `  # it is all that says what the file now holds. The base branch's name is counted.`,
+        `  HASH=$({ printf '%s\\n' "$BASE_REF"; printf '%s\\n' "$DIFF" | awk '${DIFF_NORMALIZE_AWK}'; } | sha256sum | cut -d' ' -f1)`,
         `  if [ -n "$SINCE" ]; then echo "#$NUM: a re-review was requested — a fresh verdict is the answer; left to the agent"; keep "$HASH"; continue; fi`,
         `  # This lane's verdict reviews, by the harness's own login. The hash is the LAST`,
         `  # verdict-diff marker in the body: the post step appends it after the agent's text.`,
