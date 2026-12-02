@@ -868,6 +868,11 @@ export function renderCheckOutput(_decision: MergeDecision, facts: PullRequestFa
       ? `${escalateWord}, signed off by @${facts.signoff!.person} on \`${facts.signoff!.sha.slice(0, 7)}\`: the reviewer escalated this head to a person, and a person approved it. The reviewer's reasons are in its review.`
       : "",
     signedOff.length > handoffsSigned.length ? `Escalation label \`${escalationLabel(facts, policy)}\` signed off by @${facts.signoff!.person} on \`${facts.signoff!.sha.slice(0, 7)}\`.` : "",
+    // #65: the path / size rule the head was escalated for, answered with the escalation.
+    verdict.clearedWithEscalation.length
+      ? `${verdict.clearedWithEscalation.map((d) => `\`${d.code}\` (${d.reason})`).join(" and ")} cleared by @${facts.signoff!.person}'s sign-off of the escalation: ` +
+        `${verdict.clearedWithEscalation.map((d) => (d.code === "protected-path" ? "the protected-path rule" : "the size rule")).join(" and ")} ${verdict.clearedWithEscalation.length > 1 ? "are" : "is"} what a head is escalated for, and a person has answered it.`
+      : "",
   ]
     .filter(Boolean)
     .join("\n\n");

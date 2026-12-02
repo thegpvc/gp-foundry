@@ -269,11 +269,38 @@ signoff_clears: [handoff-clauses, agent-escalate]   # optionally also: escalatio
   `trustedAuthorAssociations: []` (only the agent's verdict is an approval) a
   person can still answer an escalation, and still cannot override the agent's
   `REQUEST_CHANGES`.
+
+  **It also clears `protected-path` and `too-large` on that head.** Those two are
+  what a reviewer escalates a head for, so the person who answers the escalation
+  has answered them; the check says so and names the person (`protected-path` …
+  cleared by @person's sign-off of the escalation). Without this their approval
+  turned the check from "a human decides" into a plain `failure`. It is a fixed
+  set, those two clauses only, and it applies only to a head whose escalation a
+  person signed off. On any head the reviewer did not escalate — `APPROVE`,
+  `REQUEST_CHANGES`, no verdict — the two clauses decide exactly as before,
+  whoever approves, so they stay the backstop for a wrong `APPROVE`:
+
+  | Verdict on a protected-path or oversized head | No sign-off | A trusted person approves | Another App approves |
+  | --- | --- | --- | --- |
+  | `ESCALATE` | `action_required` | `success`, names the person | `action_required` |
+  | `APPROVE` | `failure` | `failure` | `failure` |
+  | `REQUEST_CHANGES` | `failure` | `failure` | `failure` |
+  | none | `failure` (or `neutral`, awaiting the approver) | the same | the same |
+
+  So listing `protected-path` / `too-large` under `handoff_clauses` is no longer
+  needed for this case, and is the looser choice: a handoff clause is cleared by
+  any sign-off, another App's included, whatever the reviewer's verdict — the
+  `APPROVE` row becomes `action_required` / `success` / `success`. Leave them out
+  of `handoff_clauses` to keep the backstop. A rule-decided `ESCALATE`
+  (`rule_verdicts=`) is an `ESCALATE` like any other here.
 - `escalation-label` — a sign-off also clears an escalation label (`escalationLabels`),
   under the same two conditions as `agent-escalate`: a person's, with no change
   request from anyone after it. Left out, the label holds until it is removed,
   sign-off or not. List it when
-  automation applies the label on every `ESCALATE`.
+  automation applies the label on every `ESCALATE`. A person's sign-off of the
+  label clears `protected-path` and `too-large` on that head too, as under
+  `agent-escalate` and for the same reason — whatever the reviewer's verdict
+  there, since it is the label that escalated the head and a person who answered.
 - `handoff-clauses` — the handoffs. Leave it out and a sign-off no longer clears them.
   This is the one thing another bot can sign off: a formal approval of the head from
   any other App on the repo clears a handoff clause, and a later change request

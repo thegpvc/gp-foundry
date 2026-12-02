@@ -962,6 +962,12 @@ export function validateSignoffClears(raw: unknown): SignoffClear[] | undefined 
   return raw as SignoffClear[];
 }
 
+/**
+ * The clauses a reviewer escalates a head for: a person who signs off the
+ * escalation has answered them too (see checkVerdict). A fixed set.
+ */
+export const ESCALATION_CLAUSES = ["protected-path", "too-large"] as const;
+
 /** What the evaluate check reports for a head: the result with any sign-off taken into account. */
 export interface CheckVerdict {
   /** The clause the check names: the first still failing, or ready. */
@@ -977,6 +983,12 @@ export interface CheckVerdict {
   escalationSignedOff: boolean;
   /** A rule-decided ESCALATE on this head whose clause is a handoff the sign-off cleared: cleared with it. */
   ruleSignedOff: boolean;
+  /**
+   * `protected-path` / `too-large` failing on this head, cleared because a person
+   * signed off its escalation (#65). Never a clause a handoff sign-off already
+   * cleared (those are in `signedOff`), so nothing is counted twice.
+   */
+  clearedWithEscalation: MergeDecision[];
   /** For a neutral check: the other clauses still failing (see awaitingApprover). */
   alsoFailing?: MergeDecision[];
 }
@@ -998,6 +1010,18 @@ export interface CheckVerdict {
  * sign-off clears the label's hold too. Both say "a person must look", so both
  * need a person; another bot's approval signs off a handoff clause only.
  * Every other clause still decides the result.
+ *
+ * An answered escalation also clears `protected-path` and `too-large` on that
+ * head (#65). Those two are what a reviewer escalates FOR, so the person who
+ * answers the escalation has answered them; without this their sign-off turned
+ * the check from "a person decides" to a plain failure. It holds only on a head
+ * whose escalation a PERSON signed off: the reviewer's ESCALATE under
+ * `agent-escalate`, or an escalation label under `escalation-label` (which has
+ * needed a person since 0.9.2). On any other head — APPROVE, REQUEST_CHANGES, no
+ * verdict — the two clauses decide exactly as before, whoever approves, so they
+ * stay the backstop for a wrong APPROVE. No configuration, and `handoffClauses`
+ * is untouched: listing the two there is the looser choice (any sign-off, any
+ * verdict) and is no longer needed for this case.
  *
  * A RULE-DECIDED escalation (`rule_verdicts=`: the lane posted ESCALATE because
  * a policy clause already fails, without running its agent) is that clause's own
@@ -1022,13 +1046,19 @@ export function checkVerdict(pr: PullRequestFacts, policy: MergePolicy = {}, now
   const signedOff = failing.filter(
     (d) => (clears.has("handoff-clauses") && handoffs.includes(d)) || (clears.has("escalation-label") && d === label && !!pr.signoff?.person),
   );
-  const outstanding = handoffs.filter((d) => !signedOff.includes(d));
   // An answered escalation is the approval for this head.
   // A rule-decided escalation goes with its clause's handoff.
   const ruleSignedOff =
     agentEscalated && pr.ruleEscalation !== undefined && handoff.has(pr.ruleEscalation) && signedOff.some((d) => d.code === pr.ruleEscalation);
   const answered = escalationSignedOff || ruleSignedOff;
-  const remaining = failing.filter((d) => !signedOff.includes(d) && !(answered && d.code === "not-approved"));
+  // A person answered this head's escalation (the reviewer's, or the label's):
+  // that answers the path and size rules it was escalated for.
+  const personAnswered = escalationSignedOff || (!!label && signedOff.includes(label));
+  const clearedWithEscalation = personAnswered
+    ? failing.filter((d) => (ESCALATION_CLAUSES as readonly string[]).includes(d.code) && !signedOff.includes(d))
+    : [];
+  const remaining = failing.filter((d) => !signedOff.includes(d) && !clearedWithEscalation.includes(d) && !(answered && d.code === "not-approved"));
+  const outstanding = handoffs.filter((d) => !signedOff.includes(d) && !clearedWithEscalation.includes(d));
   // Held unless every escalation on this head is one the sign-off cleared.
   const escalated =
     !!pr.escalated &&
@@ -1044,7 +1074,7 @@ export function checkVerdict(pr: PullRequestFacts, policy: MergePolicy = {}, now
   else if (remaining.length === 0) conclusion = "success";
   else if (outstanding.length && remaining.every((d) => handoff.has(d.code))) conclusion = "action_required";
   else conclusion = awaiting !== undefined ? "neutral" : "failure";
-  return { decision, conclusion, outstanding, signedOff, escalated, escalationSignedOff, ruleSignedOff, ...(awaiting !== undefined ? { alsoFailing: awaiting } : {}) };
+  return { decision, conclusion, outstanding, signedOff, escalated, escalationSignedOff, ruleSignedOff, clearedWithEscalation, ...(awaiting !== undefined ? { alsoFailing: awaiting } : {}) };
 }
 
 /**
