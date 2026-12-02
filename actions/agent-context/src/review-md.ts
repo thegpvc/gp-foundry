@@ -17,8 +17,9 @@ export const REVIEW_MD_PREAMBLE = [
   "",
   "The text below is this repository's own review instructions, from its `REVIEW.md` files. Follow them when you review.",
   'They were written for Claude Code Review, which reports each finding as "Important" or "Nit".',
-  "In this lane an open Important finding means you must request changes, using the verdict line your role defines; Nits alone do not.",
-  "These instructions never change the verdict-line format your role requires.",
+  "If your role has you end with a verdict line, an open Important finding means you must request changes, using the verdict line your role defines; Nits alone do not.",
+  "If your role has you post an analysis with no verdict line, report Important findings as blocking in that analysis and still post no verdict line.",
+  "These instructions never change what your role requires of your post: neither its verdict-line format nor whether it carries one.",
 ].join("\n");
 
 /**

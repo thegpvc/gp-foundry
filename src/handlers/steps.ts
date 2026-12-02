@@ -111,7 +111,9 @@ export function conePatterns(dirs: readonly string[]): string[] {
     const parts = d.split("/");
     for (let i = 1; i < parts.length; i++) parents.add(parts.slice(0, i).join("/"));
   }
-  return ["/*", "!/*/", ...[...parents].sort().flatMap((p) => [`/${p}/*`, `!/${p}/*/`]), ...dirs.map((d) => `/${d}/`)];
+  // A directory name is literal: `odd[1]` unescaped is a character class that never matches it.
+  const lit = (d: string): string => d.replace(/[\\*?[\]!#]/g, "\\$&");
+  return ["/*", "!/*/", ...[...parents].sort().flatMap((p) => [`/${lit(p)}/*`, `!/${lit(p)}/*/`]), ...dirs.map((d) => `/${lit(d)}/`)];
 }
 
 /**

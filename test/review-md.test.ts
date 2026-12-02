@@ -67,6 +67,7 @@ describe("REVIEW.md in a pr-review lane: compile", () => {
       const tracked = [
         "REVIEW.md", "style.md", ".github/harness.dot", ".github/CODEOWNERS", ".github/agent-setup/action.yml",
         ".github/agents/roles/reviewer.md", ".github/agents/policy/merge.yaml", ".github/workflows/ci.yml",
+        "odd[1] dir/harness.dot", "odd[1] dir/agents/role.md", "odd[1] dir/other/x.md", "odd1 dir/agents/role.md",
         ".claude/settings.json", ".claude/skills/sql/SKILL.md", ".claude/commands/x.md",
         "services/billing/REVIEW.md", "services/billing/src/charge.ts", "docs/guide.md",
       ];
@@ -77,16 +78,18 @@ describe("REVIEW.md in a pr-review lane: compile", () => {
       git(src, "init", "-q");
       git(src, "add", "-A");
       git(src, "commit", "-qm", "init");
-      const dirs = [".github/agent-setup", ".github/agents", ".claude/skills"];
+      const dirs = [".github/agent-setup", ".github/agents", ".claude/skills", "odd[1] dir/agents"]; // glob characters stay literal
       const files = (name: string, set: string[]) => {
         git(root, "clone", "-q", "--no-checkout", src, name);
         git(join(root, name), "sparse-checkout", "set", ...set);
         git(join(root, name), "checkout", "-q");
         return tracked.filter((f) => spawnSync("test", ["-f", join(root, name, f)]).status === 0);
       };
-      const cone = files("cone", ["--cone", ...dirs]);
+      const cone = files("cone", ["--cone", "--skip-checks", ...dirs]);
       const patterns = files("patterns", ["--no-cone", ...conePatterns(dirs), "**/REVIEW.md"]);
       expect(cone).toContain(".github/harness.dot");
+      expect(patterns).toContain("odd[1] dir/harness.dot");
+      expect(patterns).not.toContain("odd1 dir/agents/role.md");
       expect(patterns).toEqual(tracked.filter((f) => cone.includes(f) || f.endsWith("/REVIEW.md")));
       expect(patterns).not.toContain("services/billing/src/charge.ts");
     } finally {
