@@ -25,7 +25,7 @@ import {
   isSweep,
   isSweepStartEdge,
   isRedundantScheduleEdge,
-  edgeEvents,
+  addedEvents,
   SWEEP_START_EVENTS,
   sweepStartEventsOf,
   parseWaitFor,
@@ -136,7 +136,7 @@ export function validate(ir: Harness, deps: ValidateDeps = {}): Diagnostic[] {
     if (isSweepStartEdge(target, e) && !diamondMembers.has(target.id)) continue;
     const where = { edge: [e.from, e.to] as [string, string], line: e.line };
     if (isSweep(target)) {
-      const bad = edgeEvents(e).filter((ev) => !SWEEP_START_EVENTS.has(ev));
+      const bad = addedEvents(e).filter((ev) => !SWEEP_START_EVENTS.has(ev));
       diags.push({
         level: "error",
         code: "edge.trigger-ignored",
@@ -153,8 +153,10 @@ export function validate(ir: Harness, deps: ValidateDeps = {}): Diagnostic[] {
         message: `edge '${e.from} -> ${e.to}': on="${e.on}" adds no trigger — '${e.to}' has schedule=, so it runs on its cron and on dispatch only, and the edge would be silently ignored`,
         where,
         hint:
-          target.type === "merge-gate"
-            ? "a single gate (merge=) already evaluates a PR on its events; drop on= from the edge"
+          target.type === "merge-gate" && mergeSettingOf(target) !== undefined
+            ? "a single gate (merge=) already evaluates a PR on its own events (reviews, labels, pushes); drop on= from the edge"
+            : target.type === "merge-gate"
+              ? `a merge gate with schedule= polls on its cron and hears no PR events; drop on= from the edge (a single gate, merge="off" or "agent-only", evaluates a PR on its events)`
             : `drop on= from the edge (or schedule= from '${e.to}'); only a select="sweep" lane can be started by a pull_request event as well as its schedule`,
       });
     }

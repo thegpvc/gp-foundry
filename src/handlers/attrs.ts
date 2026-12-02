@@ -568,9 +568,21 @@ export function isRedundantScheduleEdge(edge: HarnessEdge): boolean {
   return events.length > 0 && events.every((ev) => ev === "workflow_dispatch" || ev === "schedule");
 }
 
-/** Is this edge a supported event start for a sweep? Every event one of SWEEP_START_EVENTS, and no `when=`. */
+/** The triggers every scheduled node's workflow already has: naming one on an edge adds nothing and costs nothing. */
+const SCHEDULED_ALREADY: ReadonlySet<string> = new Set(["schedule", "workflow_dispatch"]);
+
+/** The events of an edge that would be NEW triggers for a scheduled node. */
+export function addedEvents(edge: HarnessEdge): string[] {
+  return edgeEvents(edge).filter((ev) => !SCHEDULED_ALREADY.has(ev));
+}
+
+/**
+ * Is this edge a supported event start for a sweep? Every event it adds is one
+ * of SWEEP_START_EVENTS (`schedule` and `workflow_dispatch` beside them are the
+ * triggers the sweep already has), and it has no `when=`.
+ */
 export function isSweepStartEdge(node: HarnessNode, edge: HarnessEdge): boolean {
-  const events = edgeEvents(edge);
+  const events = addedEvents(edge);
   return isSweep(node) && events.length > 0 && !edge.when && events.every((ev) => SWEEP_START_EVENTS.has(ev));
 }
 
@@ -587,7 +599,7 @@ export function sweepStartEventsOf(node: HarnessNode, inEdges: HarnessEdge[]): s
   const out: string[] = [];
   for (const e of inEdges) {
     if (!isSweepStartEdge(node, e)) continue;
-    for (const ev of edgeEvents(e)) {
+    for (const ev of addedEvents(e)) {
       const action = ev === "push" ? "synchronize" : ev.slice("pull_request.".length);
       if (!out.includes(action)) out.push(action);
     }

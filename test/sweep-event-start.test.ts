@@ -272,6 +272,24 @@ describe("validation: a trigger edge into a scheduled node is never silently ign
     expect(errors(dot({ edge: 'start -> approver [on="issues.opened"]' }))).toContain("edge.trigger-ignored");
   });
 
+  it("schedule or workflow_dispatch beside a supported event are the triggers the sweep already has", () => {
+    const d = dot({ edge: 'start -> approver [on="schedule, pull_request.opened, workflow_dispatch"]' });
+    expect(errors(d)).toEqual([]);
+    expect(wf(d, "approver").on.pull_request.types).toEqual(["opened", "ready_for_review"]);
+    // An unsupported event beside them is named by itself, not the ones that are fine.
+    const bad = diags(dot({ edge: 'start -> approver [on="schedule, pull_request.labeled"]' })).filter((x) => x.code === "edge.trigger-ignored");
+    expect(bad[0]!.message).toContain('on="pull_request.labeled"');
+    expect(bad[0]!.message).not.toContain("schedule");
+  });
+
+  it("the hint for a gate says what that kind of gate does", () => {
+    const hint = (d: string) => diags(d).find((x) => x.code === "edge.trigger-ignored")!.hint!;
+    expect(hint(dot({ edge: 'start -> gate [on="pull_request.opened"]' }))).toContain("a single gate (merge=) already evaluates a PR on its own events");
+    const legacy = dot({ edge: 'start -> gate [on="pull_request.opened"]' }).replace(', merge="off"', "");
+    expect(hint(legacy)).toContain("polls on its cron and hears no PR events");
+    expect(hint(legacy)).not.toContain("already evaluates a PR on its own events");
+  });
+
   it("a when= on the starting edge is an error: the sweep selects by its own rules", () => {
     const d = diags(dot({ edge: 'start -> approver [on="pull_request.opened", when="label=go"]' })).filter((x) => x.code === "edge.trigger-ignored");
     expect(d).toHaveLength(1);
