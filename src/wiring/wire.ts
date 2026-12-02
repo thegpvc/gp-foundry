@@ -11,6 +11,7 @@ import { AGENT_TYPES } from "../ir/types.js";
 import {
   nudgedGatesOf,
   dispatchedSweepsOf,
+  sweepStartEventsOf,
   explainedGatesOf,
   rereviewLabelOf,
   mergeSettingOf,
@@ -322,6 +323,30 @@ function singleGateGuard(baseBranch: string, rollout: Rollout, botLogin: string 
   return `github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (${event})`;
 }
 
+/**
+ * Which runs of an event-started sweep (#66) do anything. Scheduled and manual
+ * runs always. An event run only for an open PR from this repository that
+ * Dependabot did not trigger: a fork's or Dependabot's event carries no secrets,
+ * so the lane could not mint its token — the scheduled sweep covers those PRs.
+ * Then a cheap scope test on the payload (the rollout's prefilter; without a
+ * rollout: not a draft, an agent branch, an allowlisted author). It only spares
+ * a runner: the select job decides scope against the live PR, as it always has.
+ */
+function sweepStartGuard(node: HarnessNode, cfg: FoundryConfig, rollout: Rollout | undefined, botLogin: string | undefined): string {
+  const pr = "github.event.pull_request";
+  const authors = authorsOf(node, cfg);
+  const scope = rollout
+    ? [`${pr}.base.ref == ${exprString(cfg.repo.base_branch)}`, scopePrefilter(rollout, botLogin, false)]
+    : [`${pr}.draft == false`, branchPrefixClause(cfg), authors ? authorClause(authors, optInLabelOf(node, cfg)) : undefined];
+  const event = [
+    `${pr}.state == 'open'`,
+    `${pr}.head.repo.full_name == github.repository`,
+    `github.actor != 'dependabot[bot]'`,
+    ...scope.filter((c): c is string => !!c),
+  ].join(" && ");
+  return `github.event_name != 'pull_request' || (${event})`;
+}
+
 export function wire(ir: Harness): WiringPlan {
   const perNode: Record<string, NodeWiring> = {};
   const byId = new Map(ir.nodes.map((n) => [n.id, n] as const));
@@ -401,6 +426,7 @@ export function wire(ir: Harness): WiringPlan {
     const rereview = hybridLane && isReadingPrLane(node) ? rereviewLabelOf(ir.config) : undefined;
     const admitLabels = [...new Set([optIn, rereview].filter((l): l is string => !!l))];
     let gateLabelEvents = false;
+    let sweepStart: string[] = [];
 
     // scheduled nodes (e.g. merge-gate) are driven by cron + manual dispatch only
     if (node.attrs.schedule !== undefined) {
@@ -408,6 +434,11 @@ export function wire(ir: Harness): WiringPlan {
       // A gate nudged by quiet verdicts takes the PR to evaluate as a dispatch input.
       const nudged = singleGate && prGates.has(node.id);
       const explained = singleGate && explainedGates.has(node.id);
+      // A sweep an event starts (#66) hears its PR events beside the cron, and
+      // takes the PR like a dispatched one. (Any other `on=` edge into a scheduled
+      // node adds nothing here; validate() makes it an error.)
+      sweepStart = sweepStartEventsOf(node, incoming.get(node.id) ?? []);
+      if (sweepStart.length) prSweeps.add(node.id);
       triggers.workflow_dispatch = nudged
         ? {
             inputs: {
@@ -424,6 +455,7 @@ export function wire(ir: Harness): WiringPlan {
         : prSweeps.has(node.id)
           ? { inputs: { pr: { description: "Consider just this PR (an upstream lane's dispatch); empty: the full sweep", required: false, type: "string" } } }
           : {};
+      if (sweepStart.length) triggers.pull_request = { types: [...sweepStart] };
       if (singleGate) {
         // The single gate also evaluates ONE PR the moment something that decides
         // it changes: a review, a label, a review request, a new commit. CI
@@ -506,7 +538,24 @@ export function wire(ir: Harness): WiringPlan {
     // the full sweep (or another PR's run). The scheduled sweep keeps the shared
     // slot. The two can overlap on one PR; the post step posts once per head, and
     // the select job passes over a head that is already decided.
-    if (prSweeps.has(node.id) && nw.concurrency) {
+    if (sweepStart.length && nw.concurrency) {
+      // Started by an event (#66): the event's PR has the same slot a dispatch for
+      // it has, and a newer event cancels the run it supersedes — that run is
+      // deciding a head the PR no longer has. A dispatch for the PR still never
+      // cancels; cancel_in_progress=false turns the event's cancelling off too.
+      const pr = "(github.event.pull_request.number || inputs.pr)";
+      const byEvent = node.attrs.cancel_in_progress !== false;
+      const fullSweep = nw.concurrency["cancel-in-progress"] === true;
+      nw.concurrency = {
+        group: `\${{ ${pr} && format('${node.id}-pr-{0}', ${pr}) || '${node.id}' }}`,
+        "cancel-in-progress": byEvent
+          ? fullSweep
+            ? "${{ github.event_name == 'pull_request' || !inputs.pr }}"
+            : "${{ github.event_name == 'pull_request' }}"
+          : false,
+      };
+      nw.guard = sweepStartGuard(node, ir.config, rollout, botLogin);
+    } else if (prSweeps.has(node.id) && nw.concurrency) {
       nw.concurrency = {
         group: `\${{ inputs.pr && format('${node.id}-pr-{0}', inputs.pr) || '${node.id}' }}`,
         // A run for one PR is never cancelled mid-agent by the next dispatch for it.

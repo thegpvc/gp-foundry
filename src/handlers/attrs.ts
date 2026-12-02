@@ -543,6 +543,68 @@ export function dispatchedSweepsOf(nodes: HarnessNode[]): HarnessNode[] {
   return nodes.filter((n) => isSweep(n) && named.has(n.id));
 }
 
+// ── a sweep started by an event (#66) ────────────────────────────────────────
+
+/**
+ * The entry events that may start a sweep for ONE pull request: it opens, its
+ * head moves (`push` reaches a PR lane as synchronize), or it leaves draft.
+ * Nothing else: a label or a review is not a new head to decide.
+ */
+export const SWEEP_START_EVENTS: ReadonlySet<string> = new Set([
+  "pull_request.opened",
+  "pull_request.synchronize",
+  "pull_request.ready_for_review",
+  "push",
+]);
+
+/** The events one edge names in `on=`. */
+export function edgeEvents(edge: HarnessEdge): string[] {
+  return (edge.on ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+}
+
+/** `on="workflow_dispatch"` alone: a scheduled node's workflow already has that trigger. */
+export function isRedundantScheduleEdge(edge: HarnessEdge): boolean {
+  const events = edgeEvents(edge);
+  return events.length > 0 && events.every((ev) => ev === "workflow_dispatch" || ev === "schedule");
+}
+
+/** Is this edge a supported event start for a sweep? Every event one of SWEEP_START_EVENTS, and no `when=`. */
+export function isSweepStartEdge(node: HarnessNode, edge: HarnessEdge): boolean {
+  const events = edgeEvents(edge);
+  return isSweep(node) && events.length > 0 && !edge.when && events.every((ev) => SWEEP_START_EVENTS.has(ev));
+}
+
+/**
+ * `start -> approver [on="pull_request.opened, pull_request.synchronize"]` into a
+ * sweep (#66): beside its cron, the sweep is started for the event's PR alone —
+ * its single-PR path (the `pr` dispatch input), in that PR's own concurrency
+ * slot, a newer event cancelling the run it supersedes. Returns the pull_request
+ * action names the workflow receives (ready_for_review is always among them: a
+ * draft is never selected, so the sweep must hear the draft end). Empty: not
+ * started by events — the sweep compiles exactly as before.
+ */
+export function sweepStartEventsOf(node: HarnessNode, inEdges: HarnessEdge[]): string[] {
+  const out: string[] = [];
+  for (const e of inEdges) {
+    if (!isSweepStartEdge(node, e)) continue;
+    for (const ev of edgeEvents(e)) {
+      const action = ev === "push" ? "synchronize" : ev.slice("pull_request.".length);
+      if (!out.includes(action)) out.push(action);
+    }
+  }
+  if (out.length && !out.includes("ready_for_review")) out.push("ready_for_review");
+  return out;
+}
+
+/**
+ * The job names (check-run names) of a sweep's own workflow, apart from its
+ * per-PR lane jobs (sweepJobNamePrefix). In a run an event started they sit on
+ * the PR's head like CI does, and are not CI.
+ */
+export function sweepOwnJobNames(node: HarnessNode): string[] {
+  return [`${node.id} select`, `${node.id} mark`, `${node.id} explain`];
+}
+
 // ── dispatch= ────────────────────────────────────────────────────────────────
 
 /**

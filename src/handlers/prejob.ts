@@ -37,6 +37,8 @@ import {
   sweepRequiresReview,
   sweepHoldsOnReviewRequests,
   dispatchedSweepsOf,
+  sweepStartEventsOf,
+  sweepOwnJobNames,
   explainGateOf,
   dispatchRaw,
   botAppSlug,
@@ -566,7 +568,11 @@ function emitSweepSelect(ctx: EmitContext): WorkflowJobFragment {
       }
     : { column: "", field: "", arg: "", entry: "" };
   // Some node's dispatch= names this sweep: a run may be started for one PR.
-  const only = dispatchedSweepsOf(ctx.nodes ?? []).some((s) => s.id === node.id);
+  // An event starts this sweep for the event's PR (#66): the same single-PR path.
+  const byEvent = sweepStartEventsOf(node, ctx.inEdges).length > 0;
+  const only = byEvent || dispatchedSweepsOf(ctx.nodes ?? []).some((s) => s.id === node.id);
+  // The PR a run is for: the event's, else the dispatch input.
+  const onlyPr = byEvent ? "${{ github.event.pull_request.number || inputs.pr }}" : "${{ inputs.pr }}";
   // explain_on= (#52): each head left waiting carries the reason, for the gate's check.
   const explain = explainGateOf(node, ctx.nodes ?? []) !== undefined;
   const w = (title: string) => (explain ? `wait_for "${title}"; ` : "");
@@ -582,6 +588,12 @@ function emitSweepSelect(ctx: EmitContext): WorkflowJobFragment {
       return []; // malformed: validate() reports it
     }
   });
+  // In a run an event started, the sweep's own jobs are check runs on the PR's
+  // head (a pull_request run's are; a scheduled or dispatched run's are not).
+  // They are neither CI still running nor CI having registered.
+  const runs = byEvent
+    ? `[.check_runs[] | select((.name // "") as $n | (((env.OWN_JOBS // "") | split("\\n") | index($n)) or ($n | startswith(env.JOB_PREFIX))) | not)]`
+    : `.check_runs`;
   const listing: string[] = hybrid
     ? [
         `# The candidates were listed and scoped by the step above: the rollout rule`,
@@ -621,8 +633,8 @@ function emitSweepSelect(ctx: EmitContext): WorkflowJobFragment {
         ...(rereviewLabelOf(ctx.config) ? { "rereview-label": rereviewLabelOf(ctx.config)! } : {}),
         // Started for one PR: read that PR, not the search (whose index lags a
         // review that has only just been posted).
-        ...(only ? { only: "${{ inputs.pr }}" } : {}),
-      })
+        ...(only ? { only: onlyPr } : {}),
+      }, byEvent)
     : [];
   const run = [
     `# Pick the PR heads that are ready for a decision. Selection is a pure`,
@@ -652,7 +664,7 @@ function emitSweepSelect(ctx: EmitContext): WorkflowJobFragment {
     ...listing,
     ...(only
       ? [
-          `# Started for one PR (an upstream lane's dispatch): that PR alone, under the`,
+          `# Started for one PR (${byEvent ? "an event on it, or a dispatch" : "an upstream lane's dispatch"}): that PR alone, under the`,
           `# same rules. A scheduled run (no pr) walks every candidate.`,
           `ONLY_PR="\${ONLY_PR//[[:space:]]/}"`,
           `if [ -n "$ONLY_PR" ]; then`,
@@ -670,7 +682,14 @@ function emitSweepSelect(ctx: EmitContext): WorkflowJobFragment {
           `# there: left alone, so it is not decided twice (twice the agent, twice the`,
           `# idle or failure count). Unreadable: nothing is left out, as before.`,
           `INFLIGHT=""`,
-          `if RUNS=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$WORKFLOW_FILE/runs?status=in_progress&per_page=50" --jq '.workflow_runs[] | select((.id | tostring) != env.GITHUB_RUN_ID) | .id' 2>/dev/null); then`,
+          ...(byEvent
+            ? [
+                `# Not in a run an event started: the PR's head has only just moved, so what`,
+                `# another run is deciding is a head the PR no longer has (and the run this`,
+                `# one supersedes may not have finished being cancelled).`,
+              ]
+            : []),
+          `if ${byEvent ? `[ -z "\${EVENT_PR:-}" ] && ` : ""}RUNS=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$WORKFLOW_FILE/runs?status=in_progress&per_page=50" --jq '.workflow_runs[] | select((.id | tostring) != env.GITHUB_RUN_ID) | .id' 2>/dev/null); then`,
           `  for RID in $RUNS; do`,
           `    INFLIGHT+=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RID/jobs?per_page=100" --jq '.jobs[] | select(.status != "completed") | .name' 2>/dev/null || true)$'\\n'`,
           `  done`,
@@ -712,8 +731,8 @@ function emitSweepSelect(ctx: EmitContext): WorkflowJobFragment {
     `  CHECKS=$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/check-runs?per_page=100&filter=all" --paginate --jq '`,
     explain
       ? // The gate's own check is not CI registering: explain_on= puts it on a head before CI may have.
-        `    .check_runs | [ ([.[] | select(.name as $n | (env.GATE_CHECKS // "") | split("\\n") | index($n) | not)] | length),`
-      : `    .check_runs | [ length,`,
+        `    ${runs} | [ ([.[] | select(.name as $n | (env.GATE_CHECKS // "") | split("\\n") | index($n) | not)] | length),`
+      : `    ${runs} | [ length,`,
     only
       ? // In a run a lane dispatched for this PR, that lane's own job is still finishing on the head.
         `      ([.[] | select(.status != "completed" and (.name as $n | (env.GATE_CHECKS // "") | split("\\n") | index($n) | not) and (.name as $n | (env.ONLY_PR // "") != "" and ((env.DISPATCHER_JOBS // "") | split("\\n") | index($n)) | not))] | length),`
@@ -808,7 +827,8 @@ function emitSweepSelect(ctx: EmitContext): WorkflowJobFragment {
           ...(gateChecks.length ? { GATE_CHECKS: gateChecks.join("\n") } : {}),
           ...(only
             ? {
-                ONLY_PR: "${{ inputs.pr }}",
+                ONLY_PR: onlyPr,
+                ...(byEvent ? { EVENT_PR: "${{ github.event.pull_request.number }}", OWN_JOBS: sweepOwnJobNames(node).join("\n") } : {}),
                 WORKFLOW_FILE: `${node.id}.yml`,
                 JOB_PREFIX: sweepJobNamePrefix(node),
                 ...(dispatcherJobs.length ? { DISPATCHER_JOBS: dispatcherJobs.join("\n") } : {}),
@@ -1095,7 +1115,7 @@ function botPassRetryAdvice(ctx: EmitContext): string {
  * The pr-scope listing step a scheduled job starts with: the rollout rule every
  * lane and the gate share, run against every open PR (or `inputs.pr`).
  */
-function scopeListSteps(ctx: EmitContext, extra: Record<string, string>): StepSpec[] {
+function scopeListSteps(ctx: EmitContext, extra: Record<string, string>, byEvent = false): StepSpec[] {
   const rollout = rolloutOf(ctx.config);
   return [
     ...(ctx.config.runtime?.mode === "vendored"
@@ -1104,7 +1124,15 @@ function scopeListSteps(ctx: EmitContext, extra: Record<string, string>): StepSp
             // A scheduled run checks out the default branch: the harness's own copy.
             uses: "actions/checkout@v5",
             name: "Checkout the scope action",
-            with: { "sparse-checkout": ".github/actions/pr-scope", "fetch-depth": 1, "persist-credentials": false },
+            with: {
+              // In a run a pull_request event started (#66) the default is the PR's own
+              // merge commit, and the code deciding scope must not be the PR's to edit:
+              // the base ref then. Empty on a schedule or a dispatch: the default branch.
+              ...(byEvent ? { ref: "${{ github.event.pull_request.base.ref }}" } : {}),
+              "sparse-checkout": ".github/actions/pr-scope",
+              "fetch-depth": 1,
+              "persist-credentials": false,
+            },
           } as StepSpec,
         ]
       : []),

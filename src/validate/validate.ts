@@ -23,6 +23,10 @@ import {
   parseMergeSetting,
   publishesCheck,
   isSweep,
+  isSweepStartEdge,
+  isRedundantScheduleEdge,
+  edgeEvents,
+  SWEEP_START_EVENTS,
   quietVerdictsRaw,
   dispatchRaw,
   mergeSettingOf,
@@ -108,6 +112,42 @@ export function validate(ir: Harness, deps: ValidateDeps = {}): Diagnostic[] {
       if (!KNOWN_EDGE_ATTRS.has(k)) {
         unknownAttr(k, KNOWN_EDGE_ATTRS, `edge '${e.from} -> ${e.to}'`, { edge: [e.from, e.to], line: e.line });
       }
+    }
+  }
+
+  // A trigger edge into a scheduled node (#66). Such a node runs on its cron and
+  // on dispatch; an `on=` edge into it used to compile cleanly and add no
+  // trigger, so the lane the graph shows starting on a push started only on the
+  // cron. The one supported case: a pull request opening, moving or leaving
+  // draft starts a sweep for that PR. (`when=`-only edges into a scheduled node
+  // are the graph's record of a handoff and never were triggers.)
+  for (const e of ir.edges) {
+    const target = byId.get(e.to);
+    if (!target || target.attrs.schedule === undefined || !e.on || isRedundantScheduleEdge(e)) continue;
+    if (isSweepStartEdge(target, e) && !diamondMembers.has(target.id)) continue;
+    const where = { edge: [e.from, e.to] as [string, string], line: e.line };
+    if (isSweep(target)) {
+      const bad = edgeEvents(e).filter((ev) => !SWEEP_START_EVENTS.has(ev));
+      diags.push({
+        level: "error",
+        code: "edge.trigger-ignored",
+        message: bad.length
+          ? `edge '${e.from} -> ${e.to}': on="${bad.join(", ")}" cannot start the sweep '${e.to}' — it would be silently ignored`
+          : `edge '${e.from} -> ${e.to}': when="${e.when}" on an edge that starts the sweep '${e.to}' is not supported — the edge would be silently ignored`,
+        where,
+        hint: `a sweep is started for one PR by on="pull_request.opened, pull_request.synchronize, pull_request.ready_for_review" (no when=); anything else reaches it through its schedule or another node's dispatch=`,
+      });
+    } else {
+      diags.push({
+        level: "error",
+        code: "edge.trigger-ignored",
+        message: `edge '${e.from} -> ${e.to}': on="${e.on}" adds no trigger — '${e.to}' has schedule=, so it runs on its cron and on dispatch only, and the edge would be silently ignored`,
+        where,
+        hint:
+          target.type === "merge-gate"
+            ? "a single gate (merge=) already evaluates a PR on its events; drop on= from the edge"
+            : `drop on= from the edge (or schedule= from '${e.to}'); only a select="sweep" lane can be started by a pull_request event as well as its schedule`,
+      });
     }
   }
 
