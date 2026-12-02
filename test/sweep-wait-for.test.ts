@@ -219,12 +219,14 @@ describe("a run for one PR waits for the named checks", () => {
   const step = () => selectStep(dot({ approver: 'wait_for="review-bot?300"', edge: START }));
   // The sweep's own jobs are on the head in an event's run; they are not what it waits for.
   const own = [run("approver select", "in_progress")];
+  const live = (o: Record<string, unknown> = {}) => ({ "repos/o/r/pulls/5": { state: "open", draft: false, head: { sha: "sha5" }, ...o } });
 
   it("polls until the check reports, then selects the head", () => {
     const fx = {
       ...head(5, [run("review-bot", "in_progress"), run("e2e", "in_progress"), ...own]),
       // From the third read on, the review bot has finished; e2e has not.
       [`${NAMED(5)}@@3`]: { check_runs: [run("review-bot"), run("e2e", "in_progress"), ...own] },
+      ...live(),
     };
     const r = runSelect(step(), [pr(5, 5)], fx, { ONLY_PR: "5", EVENT_PR: "5" });
     expect(r.status).toBe(0);
@@ -238,8 +240,31 @@ describe("a run for one PR waits for the named checks", () => {
     expect(r.stdout).toContain("#5: review-bot is still running");
   });
 
+  it("after a wait the PR is read again: a head that moved, a PR closed or made a draft, is not selected", () => {
+    const waited = { ...head(5, [run("review-bot", "in_progress")]), [`${NAMED(5)}@@2`]: { check_runs: [run("review-bot")] } };
+    for (const now of [live({ head: { sha: "newer" } }), live({ state: "closed" }), live({ draft: true }), {}]) {
+      const r = runSelect(step(), [pr(5)], { ...waited, ...now }, { ONLY_PR: "5", EVENT_PR: "5" });
+      expect(r.status).toBe(0);
+      expect(numbers(r)).toEqual([]);
+    }
+    // No wait, no second read: a check that had already reported needs none.
+    expect(numbers(runSelect(step(), [pr(5)], head(5, [run("review-bot")]), { ONLY_PR: "5", EVENT_PR: "5" }))).toEqual([5]);
+  });
+
+  it("the tests that need no waiting come first: a decided or given-up head is passed over without a poll", () => {
+    const pending = head(5, [run("review-bot", "in_progress")]);
+    const decided = { ...pending, "repos/o/r/pulls/5/reviews?per_page=100": [{ user: { login: BOT }, commit_id: "sha5", submitted_at: "2026-11-20T10:00:00Z", body: "x\n\n**Verdict:** APPROVE" }] };
+    const r = runSelect(step(), [pr(5)], decided, { ONLY_PR: "5", EVENT_PR: "5", WAIT_POLL_SECONDS: "30" });
+    expect(r.stdout).toContain("#5: already decided");
+    expect(r.stdout).not.toContain("review-bot");
+    const failed = { name: "gp-foundry/sweep-failed (approver)", status: "completed", app: { slug: "github-actions" } };
+    const spent = head(5, [run("review-bot", "in_progress"), failed, failed, failed]);
+    const g = runSelect(step(), [pr(5)], spent, { ONLY_PR: "5", EVENT_PR: "5", WAIT_POLL_SECONDS: "30" });
+    expect(g.stdout).toContain("gave up on sha5");
+  });
+
   it("a dispatched run waits too; the scheduled sweep never does", () => {
-    const fx = { ...head(5, [run("review-bot", "in_progress")]), [`${NAMED(5)}@@2`]: { check_runs: [run("review-bot")] } };
+    const fx = { ...head(5, [run("review-bot", "in_progress")]), [`${NAMED(5)}@@2`]: { check_runs: [run("review-bot")] }, ...live() };
     expect(numbers(runSelect(step(), [pr(5)], fx, { ONLY_PR: "5", EVENT_PR: "" }))).toEqual([5]);
     expect(numbers(runSelect(step(), [pr(5)], fx, { ONLY_PR: "", EVENT_PR: "" }))).toEqual([]);
   });
