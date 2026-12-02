@@ -94,12 +94,27 @@ describe("the wiring", () => {
     const w = wf(dot(), "approver");
     expect(w.on.schedule).toEqual([{ cron: "*/15 * * * *" }]);
     // ready_for_review is always heard: a draft is never selected.
-    expect(w.on.pull_request).toEqual({ types: ["opened", "synchronize", "ready_for_review"] });
+    expect(w.on.pull_request).toEqual({ types: ["opened", "synchronize", "ready_for_review"], branches: ["main"] });
     expect(w.on.workflow_dispatch.inputs.pr).toMatchObject({ type: "string", required: false });
   });
 
   it("`push` reaches the sweep as synchronize", () => {
-    expect(wf(dot({ edge: 'start -> approver [on="push"]' }), "approver").on.pull_request).toEqual({ types: ["synchronize", "ready_for_review"] });
+    expect(wf(dot({ edge: 'start -> approver [on="push"]' }), "approver").on.pull_request).toEqual({ types: ["synchronize", "ready_for_review"], branches: ["main"] });
+  });
+
+  it("only PRs into the base branch: on the trigger, in the job's if:, and on the single-PR read a dispatch takes", () => {
+    const cfg = { rollout: {}, repo: { ...loadConfig(undefined).repo, base_branch: "release/1.x" } } as any;
+    for (const edge of ['start -> approver [on="pull_request.opened"]', 'start -> approver [on="push"]']) {
+      const w = wf(dot({ edge }), "approver", cfg);
+      expect(w.on.pull_request.branches).toEqual(["release/1.x"]);
+      expect(w.jobs.approver_select.if).toContain("github.event.pull_request.base.ref == 'release/1.x'");
+      // A workflow_dispatch with a PR number goes through the same read, which refuses a PR into another base.
+      const scope = w.jobs.approver_select.steps.find((s: any) => s.id === "scope");
+      expect(scope.with["base-branch"]).toBe("release/1.x");
+      expect(scope.with.only).toBe("${{ github.event.pull_request.number || inputs.pr }}");
+    }
+    // Without a rollout the sweep has never filtered by base branch, on its schedule either: the event selects the same set.
+    expect(wf(dot(), "approver", {}).on.pull_request.branches).toBeUndefined();
   });
 
   it("the event's PR has its own slot, and a newer event cancels the run it supersedes", () => {

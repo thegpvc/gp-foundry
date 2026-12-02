@@ -39,7 +39,7 @@ describe("a verdict lane with no reviewer lane", () => {
   it("the approver starts on a push, waits only for the named check, and delivers APPROVE as a check", () => {
     const files = compile(harness()).files;
     const approver = yaml.load(files.find((f) => f.path.endsWith("/approver.yml"))!.contents) as any;
-    expect(approver.on.pull_request.types).toEqual(["opened", "synchronize", "ready_for_review"]);
+    expect(approver.on.pull_request).toEqual({ types: ["opened", "synchronize", "ready_for_review"], branches: ["main"] });
     expect(approver.concurrency["cancel-in-progress"]).toBe("${{ github.event_name == 'pull_request' }}");
     expect(Object.keys(approver.jobs)).toEqual(["approver_select", "approver_rules", "approver", "approver_mark", "approver_explain"]);
     const select = approver.jobs.approver_select.steps.find((s: any) => s.id === "select");

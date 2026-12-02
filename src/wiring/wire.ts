@@ -458,7 +458,17 @@ export function wire(ir: Harness): WiringPlan {
         : prSweeps.has(node.id)
           ? { inputs: { pr: { description: "Consider just this PR (an upstream lane's dispatch); empty: the full sweep", required: false, type: "string" } } }
           : {};
-      if (sweepStart.length) triggers.pull_request = { types: [...sweepStart] };
+      if (sweepStart.length) {
+        // A hybrid sweep considers only PRs into repo.base_branch (pr-scope's
+        // base-branch, on the scheduled list and on the single-PR read alike), so
+        // an event on a PR into any other branch starts no run at all. The job's
+        // `if:` says the same. (A name GitHub would read as a pattern is left to
+        // the `if:`. Without a rollout the sweep never filtered by base branch,
+        // on its schedule either, and its event runs select the same set.)
+        const base = ir.config.repo.base_branch;
+        const literal = /^[A-Za-z0-9._\/-]+$/.test(base);
+        triggers.pull_request = { types: [...sweepStart], ...(rollout && literal ? { branches: [base] } : {}) };
+      }
       if (singleGate) {
         // The single gate also evaluates ONE PR the moment something that decides
         // it changes: a review, a label, a review request, a new commit. CI
