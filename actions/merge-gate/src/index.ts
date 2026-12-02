@@ -32,7 +32,7 @@ import {
   filterCandidateNumbers,
   filterEvaluateCandidates,
   awaitingApprover,
-  latestHeadVerdict,
+  latestHeadVerdictDetail,
   openThreads,
   filterCountableVerdicts,
   latestAttemptPerCheck,
@@ -616,7 +616,7 @@ export async function gatherFacts(
     }
   }
   const rereviewSince = rereview?.since;
-  const headVerdict = latestHeadVerdict(
+  const headVerdictDetail = latestHeadVerdictDetail(
     reviews
       .filter((r) => r.submitted_at && isFresh(r.submitted_at, rereviewSince))
       .map((r) => ({ at: r.submitted_at!, sha: r.commit_id, author: r.user?.login, authorAssociation: r.author_association, body: r.body })),
@@ -624,6 +624,9 @@ export async function gatherFacts(
     policy,
     markers,
   );
+  const headVerdict = headVerdictDetail?.verdict;
+  // A rule-decided ESCALATE (rule_verdicts=): the clause it restates.
+  const ruleEscalation = headVerdictDetail?.rule;
 
   // A sign-off. Only when the policy has something for it to clear on this head
   // (handoff clauses; with signoff_clears, the reviewer's escalation or an
@@ -667,7 +670,7 @@ export async function gatherFacts(
     }
   }
 
-  return { ...(headCommits ? { headCommits } : {}), number: prNumber, title: pr.title, headSha: pr.head.sha, headRefName: pr.head.ref, baseRefName: pr.base.ref, labels, ciStatus, checkRuns, approvedAt, files, cleanRebase, authorLogin, dependabotUpdateType, reviewThreads, requestedReviewers, changesRequestedBy, escalated: headVerdict === "escalate" || escalationLabel({ labels }, policy) !== undefined, headVerdict, ...(signoff ? { signoff } : {}), ...(signoffUnavailable ? { signoffUnavailable } : {}), ...(rereview ? { rereview } : {}) };
+  return { ...(headCommits ? { headCommits } : {}), number: prNumber, title: pr.title, headSha: pr.head.sha, headRefName: pr.head.ref, baseRefName: pr.base.ref, labels, ciStatus, checkRuns, approvedAt, files, cleanRebase, authorLogin, dependabotUpdateType, reviewThreads, requestedReviewers, changesRequestedBy, escalated: headVerdict === "escalate" || escalationLabel({ labels }, policy) !== undefined, headVerdict, ...(ruleEscalation ? { ruleEscalation } : {}), ...(signoff ? { signoff } : {}), ...(signoffUnavailable ? { signoffUnavailable } : {}), ...(rereview ? { rereview } : {}) };
 }
 
 /** Open PRs on branch-prefix (or, when the dependabot lane is on, dependabot/) branches targeting base, oldest first. */

@@ -127,6 +127,12 @@ export interface PullRequestFacts {
   /** The trusted reviewer's latest verdict on the head, if any (see latestHeadVerdict). */
   headVerdict?: HeadVerdict;
   /**
+   * When that verdict is an ESCALATE a lane's `rule_verdicts=` job posted: the
+   * policy clause it restates (see ruleOfVerdict). It is that clause's own
+   * handoff, not the reviewer's judgement — see checkVerdict.
+   */
+  ruleEscalation?: HandoffClause;
+  /**
    * A sign-off on a policy handoff: a standing formal APPROVED review on this
    * exact head from someone other than the harness's identity, with GitHub's own
    * review decision met. Gathered only when the policy has something for it to
@@ -821,24 +827,44 @@ export function visibleBody(body: string | null | undefined): string {
   return (body ?? "").replace(/<!--[\s\S]*?-->/g, "").trimEnd();
 }
 
-export function latestHeadVerdict(
+export function latestHeadVerdict(...args: Parameters<typeof latestHeadVerdictDetail>): HeadVerdict | undefined {
+  return latestHeadVerdictDetail(...args)?.verdict;
+}
+
+/**
+ * The clause a rule-decided verdict restates, from the marker its review ENDS
+ * with (`<!-- gp-foundry:rule-verdict:<node>:<clause> -->`). The rules job writes
+ * that marker as the last thing in the body; a review an agent's text went into
+ * always has the post step's own markers after it, so no agent output can end a
+ * review this way. Undefined for any other review, or an unknown clause.
+ */
+export function ruleOfVerdict(rawBody: string | null | undefined): HandoffClause | undefined {
+  const m = /<!-- gp-foundry:rule-verdict:[^:\s]+:([a-z-]+) -->\s*$/.exec(rawBody ?? "");
+  return m && (HANDOFF_CLAUSES as readonly string[]).includes(m[1]!) ? (m[1] as HandoffClause) : undefined;
+}
+
+/** latestHeadVerdict, with what an escalation was: `rule` when a rule_verdicts= job posted it. */
+export function latestHeadVerdictDetail(
   reviews: ReviewFact[],
   headSha: string | undefined,
   trust: VerdictTrustPolicy,
   markers: { approval?: RegExp; rejection?: RegExp; escalation: RegExp },
-): HeadVerdict | undefined {
+): { verdict: HeadVerdict; rule?: HandoffClause } | undefined {
   if (!headSha) return undefined;
   const verdicts = reviews
     .filter((r) => r.sha === headSha && r.body)
     .filter((r) => isCountableVerdict({ at: r.at, kind: "approve", author: r.author, authorAssociation: r.authorAssociation, source: "review" }, trust))
-    .map((r) => ({ at: r.at, body: visibleBody(r.body) }))
+    .map((r) => ({ at: r.at, body: visibleBody(r.body), raw: r.body }))
     .filter((r) => [markers.approval, markers.rejection, markers.escalation].some((re) => re?.test(r.body)))
     .sort((a, b) => parseTimestamp(a.at) - parseTimestamp(b.at));
   const last = verdicts[verdicts.length - 1];
   if (!last) return undefined;
-  if (markers.escalation.test(last.body)) return "escalate";
-  if (markers.approval?.test(last.body)) return "approve";
-  return "reject";
+  if (markers.escalation.test(last.body)) {
+    const rule = ruleOfVerdict(last.raw);
+    return { verdict: "escalate", ...(rule ? { rule } : {}) };
+  }
+  if (markers.approval?.test(last.body)) return { verdict: "approve" };
+  return { verdict: "reject" };
 }
 
 /** Is the trusted reviewer's latest verdict on this head an escalation? */
@@ -949,6 +975,8 @@ export interface CheckVerdict {
   escalated: boolean;
   /** The reviewer's ESCALATE on this head, answered by the sign-off (`agent-escalate`). */
   escalationSignedOff: boolean;
+  /** A rule-decided ESCALATE on this head whose clause is a handoff the sign-off cleared: cleared with it. */
+  ruleSignedOff: boolean;
   /** For a neutral check: the other clauses still failing (see awaitingApprover). */
   alsoFailing?: MergeDecision[];
 }
@@ -970,7 +998,18 @@ export interface CheckVerdict {
  * sign-off clears the label's hold too. Both say "a person must look", so both
  * need a person; another bot's approval signs off a handoff clause only.
  * Every other clause still decides the result.
- * Merging never reads this: see evaluateMergeGate.
+ *
+ * A RULE-DECIDED escalation (`rule_verdicts=`: the lane posted ESCALATE because
+ * a policy clause already fails, without running its agent) is that clause's own
+ * handoff, not a reviewer's judgement. When the clause it names is a handoff
+ * clause, is failing on this head, and the sign-off clears it (`handoff-clauses`),
+ * the escalation is cleared with it and stands in for the approval nobody was
+ * asked for — exactly what the same sign-off gives when an agent approved the
+ * head. A rule for a clause that is not a handoff clause, or that no longer
+ * fails here, is an escalation like any other.
+ *
+ * Merging never reads this: see evaluateMergeGate. The check can pass on an
+ * escalated head; the pipeline still never merges one (actOnDecision).
  */
 export function checkVerdict(pr: PullRequestFacts, policy: MergePolicy = {}, nowMs: number = Date.now()): CheckVerdict {
   const handoff = new Set<string>(policy.handoffClauses ?? []);
@@ -985,11 +1024,15 @@ export function checkVerdict(pr: PullRequestFacts, policy: MergePolicy = {}, now
   );
   const outstanding = handoffs.filter((d) => !signedOff.includes(d));
   // An answered escalation is the approval for this head.
-  const remaining = failing.filter((d) => !signedOff.includes(d) && !(escalationSignedOff && d.code === "not-approved"));
+  // A rule-decided escalation goes with its clause's handoff.
+  const ruleSignedOff =
+    agentEscalated && pr.ruleEscalation !== undefined && handoff.has(pr.ruleEscalation) && signedOff.some((d) => d.code === pr.ruleEscalation);
+  const answered = escalationSignedOff || ruleSignedOff;
+  const remaining = failing.filter((d) => !signedOff.includes(d) && !(answered && d.code === "not-approved"));
   // Held unless every escalation on this head is one the sign-off cleared.
   const escalated =
     !!pr.escalated &&
-    !((agentEscalated || !!label) && (!agentEscalated || escalationSignedOff) && (!label || signedOff.includes(label)));
+    !((agentEscalated || !!label) && (!agentEscalated || answered) && (!label || signedOff.includes(label)));
   const decision: MergeDecision = remaining.length < failing.length
     ? (remaining[0] ?? { action: "merge", code: "ready-to-merge", reason: "every clause passes, the rest signed off" })
     : evaluateMergeGate(pr, policy, nowMs);
@@ -1001,7 +1044,7 @@ export function checkVerdict(pr: PullRequestFacts, policy: MergePolicy = {}, now
   else if (remaining.length === 0) conclusion = "success";
   else if (outstanding.length && remaining.every((d) => handoff.has(d.code))) conclusion = "action_required";
   else conclusion = awaiting !== undefined ? "neutral" : "failure";
-  return { decision, conclusion, outstanding, signedOff, escalated, escalationSignedOff, ...(awaiting !== undefined ? { alsoFailing: awaiting } : {}) };
+  return { decision, conclusion, outstanding, signedOff, escalated, escalationSignedOff, ruleSignedOff, ...(awaiting !== undefined ? { alsoFailing: awaiting } : {}) };
 }
 
 /**

@@ -376,7 +376,7 @@ listing, globs and counting the gate's own clauses use (`ruleVerdict` in `gate.t
 and sets two outputs: `rule-decided`, the heads a rule decides, each with `rule` and
 a one-sentence `reason`; and `rule-remaining`, the rest. It writes nothing: the
 workflow posts the `**Verdict:** ESCALATE` review with the lane's own token, and the
-gate then reads that review as the bot's escalation like any other (the check is
+gate then reads that review as the bot's escalation (see the sign-off note below; the check is
 `action_required`; an escalated head is never merged). The gate still applies the
 clause itself, so a head this mode does not decide is held all the same.
 
@@ -388,6 +388,18 @@ clause itself, so a head this mode does not decide is held all the same.
   verdict.
 - **Every doubt leaves the head to the agent**: a PR that cannot be read, a head that
   moved since it was selected, a closed PR, no policy file on the base branch yet.
+
+**A rule verdict and a sign-off.** The review the workflow posts ends with
+`<!-- gp-foundry:rule-verdict:<node>:<clause> -->`. The gate reads that marker only from
+the verdict it already trusts (the bot's latest on the head) and only as the last thing in
+the body, where no agent's text can put it. Such an escalation is the clause's own handoff,
+not a reviewer's judgement: when the clause is one of `handoff_clauses`, is failing on the
+head, and a sign-off clears it (`signoff_clears` includes `handoff-clauses`, the default),
+the escalation is cleared with it and the check can pass — the same result that sign-off
+gives when an agent approved the head. `agent-escalate` is not needed for it, and still
+governs an agent's own ESCALATE. A rule for a clause that is not a handoff clause stays an
+escalation like any other. Unchanged: the pipeline never merges a head whose verdict is
+escalate, rule-decided or not — the check passes and a person merges.
 
 `token` needs only `pull-requests: read`.
 
