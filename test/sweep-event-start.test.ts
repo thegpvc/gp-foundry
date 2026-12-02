@@ -186,6 +186,32 @@ describe("the wiring", () => {
   });
 });
 
+describe("an event's run holds the lane to the verdict grammar exactly as the scheduled sweep does (#66 gap c)", () => {
+  // The lane job and its mark job are the same jobs on every trigger. What a
+  // result with no verdict line does there — nothing posted, as a review or as a
+  // quiet check; the head not marked decided; the run counted towards the idle
+  // cap and then sweep-failed — is covered where those scripts are run
+  // (post-review.test.ts, reviewer-controls.test.ts, quiet-verdicts.test.ts).
+  // Here: an event start changes neither script nor what it is told.
+  const APP = { app_id_secret: "AGENT_APP_ID", app_key_secret: "AGENT_APP_PRIVATE_KEY", bot_login: "agent-app[bot]" };
+  for (const [mode, attrs] of [["a review", ""], ["a quiet check", 'quiet_verdicts="APPROVE"']] as const) {
+    it(`posting ${mode}: the post step requires a verdict line, and it and the mark job are byte-identical to the scheduled sweep's`, () => {
+      const cfg = { rollout: {}, identity: APP } as any;
+      const scheduled = wf(dot({ edge: "", approver: attrs }), "approver", cfg);
+      const event = wf(dot({ approver: attrs }), "approver", cfg);
+      const post = (w: any) => w.jobs.approver.steps.find((s: any) => s.name === "Post the review");
+      expect(post(event).env.REQUIRE_VERDICT).toBe("true");
+      expect(post(event).run).toBe(post(scheduled).run);
+      expect(post(event).env).toEqual(post(scheduled).env);
+      // No review and no check without one of the exact verdict lines.
+      expect(post(event).run).toContain("is not one of the verdict lines");
+      expect(event.jobs.approver_mark.steps).toEqual(scheduled.jobs.approver_mark.steps);
+      expect(event.jobs.approver_mark.if).toBe(scheduled.jobs.approver_mark.if);
+      expect(event.jobs.approver.if).toBe(scheduled.jobs.approver.if);
+    });
+  }
+});
+
 describe("the select job in a run an event started", () => {
   const step = () => selectStep(dot());
   // In a pull_request run the sweep's own jobs are check runs on the PR's head.
