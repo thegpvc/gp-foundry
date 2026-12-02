@@ -181,7 +181,19 @@ inputs:
       rules, carry, mark and explain jobs, and `<node> #*` for the lane's own).
       Such a run is left out of the CI rollup and the required-checks test in
       every state — in progress, cancelled, failed or successful — but only when
-      the `github-actions` app wrote it. Empty: off.
+      the `github-actions` app wrote it AND its workflow run is of one of
+      `lane-workflows`. Empty: off.
+    required: false
+    default: ""
+  lane-workflows:
+    description: >
+      With `lane-checks`: newline-separated workflow files
+      (`.github/workflows/<node>.yml`) of those lanes. A check run named like a
+      lane job is left out only when its workflow run is of one of these files
+      (one read per workflow run, with the checks token or `actions-token`;
+      needs `actions: read`), so a CI job that merely shares the name still
+      counts. A run whose workflow cannot be read counts as CI. The compiler
+      writes it.
     required: false
     default: ""
   verdict-scan:

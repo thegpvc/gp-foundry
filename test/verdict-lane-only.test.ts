@@ -58,6 +58,7 @@ describe("a verdict lane with no reviewer lane", () => {
     const step = gate.jobs.gate.steps.find((s: any) => String(s.uses).includes("merge-gate"));
     expect(step.with["verdict-scan"]).toBe("true");
     // The event-started sweep's jobs sit on the PR's head; the gate is told they are not CI.
+    expect(step.with["lane-workflows"]).toBe(".github/workflows/approver.yml");
     expect(step.with["lane-checks"]).toBe("approver select\napprover rules\napprover carry\napprover mark\napprover explain\napprover #*");
     expect(step.with["verdict-checks"]).toBe("gp-foundry/verdict (approver)");
   });
