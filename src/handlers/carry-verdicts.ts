@@ -34,11 +34,13 @@
  * cannot be read. A carried verdict records the same hash, so it carries again.
  */
 import type { EmitContext, StepSpec, WorkflowJobFragment } from "../ir/types.js";
-import { QUIET_CHECK_JQ, QUIET_TITLE_PREFIX, VERDICT_PREFIX } from "../shared/verdicts.js";
+import { QUIET_CHECK_JQ, QUIET_TITLE_PREFIX, VERDICT_PREFIX, parseVerdictWords, verdictLine } from "../shared/verdicts.js";
 import {
   CARRIED_MARKER_PREFIX,
   DEFAULT_POST_MARKER,
   POSTED_MARKER_PREFIX,
+  RULE_VERDICT_MARKER_PREFIX,
+  rereviewLabelOf,
   VERDICT_DIFF_EXTERNAL_ID_SEP,
   VERDICT_DIFF_MARKER_PREFIX,
   carriesVerdicts,
@@ -62,8 +64,6 @@ const EARLIER_HEADS_QUERY =
   " timelineItems(itemTypes: [HEAD_REF_FORCE_PUSHED_EVENT], last: 10) { nodes { ... on HeadRefForcePushedEvent { beforeCommit { oid } } } }" +
   " commits(last: 20) { nodes { commit { oid } } } } } }";
 
-export function emitSweepCarry(ctx: EmitContext): WorkflowJobFragment | undefined {
-  const node = ctx.node;
 /**
  * The diff, normalized for hashing, one file section (`diff --git …`) at a time.
  *
@@ -91,12 +91,21 @@ export const DIFF_NORMALIZE_AWK = [
   `END { flush() }`,
 ].join("\n");
 
+export function emitSweepCarry(ctx: EmitContext): WorkflowJobFragment | undefined {
+  const node = ctx.node;
   if (!carriesVerdicts(node, ctx.config)) return undefined;
   const input = carryInputJobId(node, ctx.nodes ?? []);
   const quiet = quietVerdictsOf(node, ctx.config);
   const { targets, quietGates } = postDispatchParts(ctx);
   const dispatching = targets.length > 0 || (quiet !== undefined && quietGates.length > 0);
   const writesWithGithubToken = tokenExpr(ctx) === "${{ github.token }}";
+  const rereview = rereviewLabelOf(ctx.config);
+  let words = parseVerdictWords(undefined);
+  try {
+    words = parseVerdictWords(ctx.config.verdicts);
+  } catch {
+    // malformed: validate() reports it
+  }
   let marker = DEFAULT_POST_MARKER;
   try {
     marker = parsePostMarker(node);
@@ -124,6 +133,10 @@ export const DIFF_NORMALIZE_AWK = [
         DIFF_PREFIX: VERDICT_DIFF_MARKER_PREFIX,
         DIFF_EXT_SEP: VERDICT_DIFF_EXTERNAL_ID_SEP,
         CARRIED_PREFIX: CARRIED_MARKER_PREFIX,
+        RULE_PREFIX: RULE_VERDICT_MARKER_PREFIX,
+        APPROVE_LINE: verdictLine(words.approve),
+        REJECT_WORD: words.requestChanges,
+        ...(rereview ? { REREVIEW_LABEL: rereview } : {}),
         MAX_FILES: String(CARRY_MAX_FILES),
         ...(quiet
           ? { QUIET_LINES: quiet.lines, VERDICT_CHECK: quiet.check, BOT_APP: quiet.app, MAX_EARLIER: String(CARRY_MAX_EARLIER), EARLIER_HEADS_QUERY }
@@ -169,12 +182,21 @@ export const DIFF_NORMALIZE_AWK = [
         `  if [ -n "$SINCE" ]; then echo "#$NUM: a re-review was requested — a fresh verdict is the answer; left to the agent"; keep "$HASH"; continue; fi`,
         `  # This lane's verdict reviews, by the harness's own login. The hash is the LAST`,
         `  # verdict-diff marker in the body: the post step appends it after the agent's text.`,
-        `  if ! MINE=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUM/reviews?per_page=100" --paginate --jq '`,
-        `      .[] | select(.user.login == env.BOT_LOGIN) | (.body // "") as $b`,
-        `      | select($b | contains(env.POSTED_PREFIX + env.NODE + ":"))`,
+        `  # A review is this lane's verdict only when its body ENDS as this lane's writers`,
+        `  # end it: the posted trailer for this node and for the review's own commit, then`,
+        `  # at most one harness marker (the diff hash, or a rule verdict's). A trailer`,
+        `  # quoted inside any lane's agent text is followed by that lane's real trailer,`,
+        `  # so what follows the last occurrence is never text an agent wrote.`,
+        `  if ! REVIEWS=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUM/reviews?per_page=100" --paginate) || ! MINE=$(jq -r -s '`,
+        `      (add // [])[] | select(.user.login == env.BOT_LOGIN) | ((.body // "") | sub("\\\\s+$"; "")) as $b`,
+        `      | (.commit_id // "") as $c | ($b | split(env.POSTED_PREFIX + env.NODE + ":" + $c + " -->")) as $parts`,
+        `      | select(($parts | length) > 1) | ($parts | last) as $tail`,
+        `      | ("\\n" + env.DIFF_PREFIX + env.NODE + ":") as $d`,
+        `      | select($tail == "" or ($tail | startswith($d)) or ($tail | startswith("\\n" + env.RULE_PREFIX + env.NODE + ":")))`,
+        `      | select(($tail | split("-->") | length) <= 2)`,
         `      | ($b | gsub("<!--[\\\\s\\\\S]*?-->"; "") | split("\\n") | map(gsub("^\\\\s+|\\\\s+$"; "")) | map(select(length > 0)) | (last // "")) as $line`,
         `      | select(env.VERDICT_LINES | split("\\n") | any(.[]; . == $line))`,
-        `      | [(.submitted_at // ""), (.commit_id // ""), $line, ($b | split(env.DIFF_PREFIX + env.NODE + ":") | if length > 1 then (last | .[0:64]) else "" end)] | @tsv'); then`,
+        `      | [(.submitted_at // ""), (.commit_id // ""), $line, (if ($tail | startswith($d)) then ($tail | ltrimstr($d) | rtrimstr(" -->")) else "" end)] | @tsv' <<< "$REVIEWS"); then`,
         `    echo "#$NUM: could not read its reviews — left to the agent"; keep "$HASH"; continue`,
         `  fi`,
         ...(quiet
@@ -210,6 +232,38 @@ export const DIFF_NORMALIZE_AWK = [
         `  if [ "$OLD_HASH" != "$HASH" ]; then echo "#$NUM: the diff has changed since the verdict on $OLD — left to the agent"; keep "$HASH"; continue; fi`,
         `  # The verdict line is taken from the configured lines, not from what was read.`,
         `  if ! grep -qxF -- "$LINE" <<< "$VERDICT_LINES"; then keep "$HASH"; continue; fi`,
+        `  if [ "$LINE" = "$APPROVE_LINE" ]; then`,
+        `    # An approval is carried only while it is still the last word. The gate takes`,
+        `    # the LATEST verdict, and counts a rejection from anyone: a review that requests`,
+        `    # changes, or a comment-review whose text carries the rejection marker and is`,
+        `    # not itself an approval (and, where a policy counts them, such a PR comment).`,
+        `    # Restated now, the approval would be newer than a rejection that overrode it.`,
+        `    export CARRY_AT="$_AT"`,
+        `    if ! REJECTED=$(jq -r -s '`,
+        `        [ (add // [])[] | select((.submitted_at // "") > env.CARRY_AT)`,
+        `          | ((.body // "") | gsub("<!--[\\\\s\\\\S]*?-->"; "") | sub("\\\\s+$"; "")) as $v`,
+        `          | (.state == "APPROVED" or (.state == "COMMENTED" and (($v | split("\\n") | last // "" | gsub("^[ \\\\t]+|[ \\\\t]+$"; "")) == env.APPROVE_LINE))) as $approval`,
+        `          | select(($approval | not) and (.state == "CHANGES_REQUESTED" or (.state == "COMMENTED" and ($v | test("Verdict.*" + env.REJECT_WORD))))) ] | length' <<< "$REVIEWS") \\`,
+        `      || ! REJECTING_COMMENTS=$(gh api "repos/$GITHUB_REPOSITORY/issues/$NUM/comments?per_page=100" --paginate | jq -r -s '`,
+        `        [ (add // [])[] | select((.created_at // "") > env.CARRY_AT)`,
+        `          | ((.body // "") | gsub("<!--[\\\\s\\\\S]*?-->"; "") | sub("\\\\s+$"; "")) as $v`,
+        `          | select((($v | split("\\n") | last // "" | gsub("^[ \\\\t]+|[ \\\\t]+$"; "")) != env.APPROVE_LINE) and ($v | test("Verdict.*" + env.REJECT_WORD))) ] | length'); then`,
+        `      echo "#$NUM: could not read what followed the approval on $OLD — left to the agent"; keep "$HASH"; continue`,
+        `    fi`,
+        `    if [ "$REJECTED" != "0" ] || [ "$REJECTING_COMMENTS" != "0" ]; then`,
+        `      echo "#$NUM: changes were requested after the approval on $OLD — it is not carried; left to the agent"; keep "$HASH"; continue`,
+        `    fi`,
+        `  fi`,
+        ...(rereview
+          ? [
+              `  # A re-review requested since this head was selected asks for a fresh verdict:`,
+              `  # read the label now, immediately before restating an old one.`,
+              `  if ! LABELS=$(gh api "repos/$GITHUB_REPOSITORY/issues/$NUM/labels?per_page=100" --paginate --jq '.[].name'); then`,
+              `    echo "#$NUM: could not read the PR's labels — left to the agent"; keep "$HASH"; continue`,
+              `  fi`,
+              `  if grep -qxF -- "$REREVIEW_LABEL" <<< "$LABELS"; then echo "#$NUM: a re-review was requested — a fresh verdict is the answer; left to the agent"; keep "$HASH"; continue; fi`,
+            ]
+          : []),
         `  TEXT="Carried from commit $OLD because the diff is unchanged: this pull request changes exactly what it changed at that commit, so the verdict $NODE gave there stands for this head. No agent reviewed this head."`,
         `  STAMP="$DIFF_PREFIX$NODE:$HASH -->"`,
         ...(quiet
@@ -232,8 +286,9 @@ export const DIFF_NORMALIZE_AWK = [
           : []),
         `  HEADING="\${POST_MARKER//<n>/$NUM}"`,
         `  HEADING="\${HEADING//<sha>/$SHA}"`,
+        `  # The body ends as every verdict of this lane does: the posted trailer, then the diff marker.`,
         `  printf '%s\\n\\n### Verdict carried\\n\\n%s\\n\\n%s\\n\\n%s%s:%s -->\\n%s%s:%s -->\\n%s' \\`,
-        `    "$HEADING" "$TEXT" "$LINE" "$POSTED_PREFIX" "$NODE" "$SHA" "$CARRIED_PREFIX" "$NODE" "$OLD" "$STAMP" \\`,
+        `    "$HEADING" "$TEXT" "$LINE" "$CARRIED_PREFIX" "$NODE" "$OLD" "$POSTED_PREFIX" "$NODE" "$SHA" "$STAMP" \\`,
         `    | jq -Rs --arg sha "$SHA" '{commit_id: $sha, event: "COMMENT", body: .}' > "$PAYLOAD"`,
         `  if GH_TOKEN="$POST_TOKEN" gh api --method POST "repos/$GITHUB_REPOSITORY/pulls/$NUM/reviews" --input "$PAYLOAD" > /dev/null 2> "$ERR"; then`,
         `    echo "#$NUM: carried $LINE from $OLD to $SHA — the agent is not run on this head"`,
