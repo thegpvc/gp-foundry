@@ -867,12 +867,15 @@ export function validate(ir: Harness, deps: ValidateDeps = {}): Diagnostic[] {
           message: `quiet_verdicts= on '${n.id}' needs App auth with identity.bot_login set to the App's bot (\`<app>[bot]\`): the verdict is a check run the App owns, and only the App's runs count`,
           where: at,
         });
-      } else if (!sweepRequiresReview(n)) {
+      } else if (!sweepRequiresReview(n) && !ir.nodes.some((g) => g.type === "merge-gate" && mergeSettingOf(g) !== undefined)) {
+        // A single gate finds such a PR itself (#66 D): its scheduled pass also
+        // lists the PRs whose head carries the verdict check. Only without one
+        // is there nothing to find it.
         diags.push({
           level: "warning",
           code: "node.quiet-verdicts-unfindable",
-          message: `quiet_verdicts= on '${n.id}' without requires_review=true: a PR whose only bot verdict is quiet leaves no bot review, so the gate's scheduled pass (which finds PRs by \`reviewed-by:\`) cannot find it — it relies on the dispatch after the verdict alone`,
-          hint: "set requires_review=true so a reviewer lane's review precedes the verdict",
+          message: `quiet_verdicts= on '${n.id}' without requires_review=true, and no single gate (merge=) in the graph: a PR whose only bot verdict is quiet leaves no bot review, and nothing lists PRs by their verdict check`,
+          hint: "add a single gate (merge=), whose scheduled pass looks for the verdict check, or set requires_review=true so a reviewer lane's review precedes the verdict",
           where: at,
         });
       }

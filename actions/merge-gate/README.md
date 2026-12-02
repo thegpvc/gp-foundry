@@ -318,6 +318,12 @@ verdict when `verdict-checks` names it (the compiler writes it) and its app is
 review's event does, so the lane's post step dispatches the gate with the PR as its `pr`
 input (`pr-number` falls back to it). The scheduled pass covers a failed dispatch when the PR
 carries a bot review for its `reviewed-by:` search (a quiet lane with `requires_review=true`).
+For a quiet lane without it — no reviewer lane, so an approved PR carries no bot review —
+the compiler sets `verdict-scan: "true"`: the scheduled pass also lists the open PRs whose
+head carries a `verdict-checks` check from `verdict-app` (one paged GraphQL query over the
+open PRs, the 500 most recently changed, each head's check suites filtered to the check's
+name). It only adds candidates; every head is still judged on live state, and a failed scan
+leaves the search's candidates.
 
 **Waking your own workflows** (`dispatch=` on the gate). A workflow that acts on the gate's
 result — submitting a formal approval once the check passes, say — cannot rely on

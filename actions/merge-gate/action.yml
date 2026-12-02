@@ -173,6 +173,16 @@ inputs:
       verdict checks count.
     required: false
     default: ""
+  verdict-scan:
+    description: >
+      With `merge` and `verdict-checks`, on the scheduled pass: "true" also lists
+      the open PRs whose head carries a verdict check from `verdict-app`, beside
+      the search for PRs the bot has reviewed — a PR whose only verdict is quiet
+      has no bot review to be found by. One paged query over the open PRs (the
+      500 most recently changed). The compiler sets it when a lane with
+      quiet_verdicts has no requires_review. Default: off.
+    required: false
+    default: "false"
   rereview-label:
     description: >
       With `merge`: the label that asks for a fresh review and verdict on the

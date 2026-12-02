@@ -852,6 +852,9 @@ function emitSingleGate(ctx: EmitContext, merge: MergeSetting, requiredChecks: s
       "policy-path": resolveFile(ctx, node.files.policy),
       "base-branch": ctx.config.repo.base_branch,
       ...verdictCheckInputs(ctx),
+      // A quiet verdict lane with no reviewer lane ahead of it (#66 D): its PRs
+      // carry no bot review, so the scheduled pass also looks for the verdict check.
+      ...((ctx.nodes ?? []).some((n) => quietVerdictsOf(n, ctx.config) && n.attrs.requires_review !== true) ? { "verdict-scan": "true" } : {}),
       ...(ctx.config.identity?.bot_login ? { "bot-login": ctx.config.identity.bot_login } : {}),
       ...(verdictsInput(ctx) ? { verdicts: verdictsInput(ctx)! } : {}),
       ...(requiredChecks.length ? { "required-checks": requiredChecks.join(",") } : {}),

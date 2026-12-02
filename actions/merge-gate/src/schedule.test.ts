@@ -62,6 +62,7 @@ class World {
   order: string[] = [];
   /** Workflow file per workflow run id (actions.getWorkflowRun); unmapped: the read fails. */
   workflowOf: Record<string, string> = {};
+  failScan = false;
   failSearch = false;
   /** The search honours `-label:"…"` (real GitHub does); off, only the gate's own scope test filters. */
   honourLabelExclusion = true;
@@ -144,6 +145,30 @@ class World {
                 labels: { nodes: p.labels.map((name) => ({ name })) },
                 reviewRequests: { totalCount: 0 },
               })),
+            },
+          };
+        }
+        if (query.includes("pullRequests(states: OPEN")) {
+          w.count("graphql.scan");
+          if (w.failScan) throw new Error("scan failed");
+          const open = [...w.prs.values()].filter((p) => (p.state ?? "open") === "open");
+          const start = vars.cursor ? Number(vars.cursor) : 0;
+          return {
+            repository: {
+              pullRequests: {
+                pageInfo: { hasNextPage: start + 50 < open.length, endCursor: String(start + 50) },
+                nodes: open.slice(start, start + 50).map((p) => ({
+                  number: p.number,
+                  headRefOid: sha(p.number, p.head),
+                  baseRefName: "main",
+                  isDraft: !!p.draft,
+                  updatedAt: "2026-11-16T00:00:00Z",
+                  author: { __typename: (p.user ?? BOT).endsWith("[bot]") ? "Bot" : "User", login: p.user ?? BOT },
+                  labels: { nodes: p.labels.map((name) => ({ name })) },
+                  reviewRequests: { totalCount: 0 },
+                  commits: { nodes: [{ commit: { oid: sha(p.number, p.head), checkSuites: { nodes: (p.extra ?? []).filter((c) => c.name === vars.check).map((c) => ({ app: { slug: c.app } })) } } }] },
+                })),
+              },
             },
           };
         }
@@ -249,7 +274,7 @@ const POLICY = {
 let run = 0;
 function tick(
   w: World,
-  opts: { prNumber?: number; budgetSeconds?: number; merge?: "off" | "agent-only"; rotation?: number; rollout?: { skipLabel?: string; authors?: string[] }; rereview?: boolean; quiet?: boolean; self?: { runId?: string; jobCheckName?: string }; waiting?: { title: string; sha: string } } = {},
+  opts: { prNumber?: number; budgetSeconds?: number; merge?: "off" | "agent-only"; rotation?: number; rollout?: { skipLabel?: string; authors?: string[] }; rereview?: boolean; quiet?: boolean; scan?: boolean; self?: { runId?: string; jobCheckName?: string }; waiting?: { title: string; sha: string } } = {},
 ) {
   const o = w.octokit();
   const before = w.total();
@@ -272,6 +297,7 @@ function tick(
     rotation: opts.rotation ?? run++,
     now: () => w.clock,
     ...(opts.waiting ? { waiting: opts.waiting } : {}),
+    ...(opts.scan ? { verdictScan: true } : {}),
   }).then((r) => ({ ...r, calls: w.total() - before }));
 }
 
@@ -806,6 +832,36 @@ describe("quiet_verdicts: a verdict delivered as a check run", () => {
   const T = (h: number) => `2026-11-16T${String(h).padStart(2, "0")}:00:00Z`;
   const quiet = (word: string, at: string, over: object = {}) => ({
     name: QUIET_CHECK, status: "completed", conclusion: "success", app: QUIET_APP, completed_at: at, output: { title: `Verdict: ${word}`, summary: "Looks right." }, ...over,
+  });
+
+  it("verdict-scan (#66 D): the scheduled pass finds a PR whose only verdict is quiet, with no bot review on it", async () => {
+    const w = new World();
+    w.add({ number: 1 }); // never reviewed: the reviewed-by search does not return it
+    w.add({ number: 2 }); // no verdict at all: not a candidate
+    w.add({ number: 3 }); // a check of that name from another app is not a verdict
+    w.prs.get(1)!.extra = [{ ...quiet("APPROVE", T(10)), head_sha: w.headSha(1) }];
+    w.prs.get(3)!.extra = [{ ...quiet("APPROVE", T(10), { app: "someone-else" }), head_sha: w.headSha(3) }];
+    // Off: the pass cannot see it.
+    expect((await tick(w, { quiet: true })).evaluated).toBe(0);
+    expect(w.calls["graphql.scan"]).toBeUndefined();
+    // On: one scan beside the search, and only the PR with the App's verdict is evaluated.
+    const t = await tick(w, { quiet: true, scan: true });
+    expect(w.calls["graphql.scan"]).toBe(1);
+    expect(t.evaluated).toBe(1);
+    expect(current(w, 1, "success")).toBe(true);
+    expect(w.result(2)).toBeUndefined();
+    expect(w.result(3)).toBeUndefined();
+  });
+
+  it("verdict-scan: a failed scan leaves the reviewed PRs to the pass; it is not asked for on a run for one PR", async () => {
+    const w = new World();
+    w.add({ number: 1, reviewed: true, verdict: "APPROVE" });
+    w.failScan = true;
+    expect((await tick(w, { quiet: true, scan: true })).evaluated).toBe(1);
+    w.failScan = false;
+    const scans = w.calls["graphql.scan"] ?? 0;
+    await tick(w, { quiet: true, scan: true, prNumber: 1 });
+    expect(w.calls["graphql.scan"] ?? 0).toBe(scans);
   });
 
   it("a head with only a quiet APPROVE gets its result — and a rerun of the gate changes nothing", async () => {

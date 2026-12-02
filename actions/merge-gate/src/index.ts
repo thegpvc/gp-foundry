@@ -56,7 +56,7 @@ import { parseVerdictWords, quietVerdictOf, verdictLine, verdictRegexSource, typ
 import { commitAuthorOf, inScope, isAgentWritten, isBotWritten, isGitHubSignedBy, type Rollout } from "../../../src/shared/scope.js";
 import { isFresh, requestedAt, type LabelEvent } from "../../../src/shared/rereview.js";
 import { decideByRule, parseRules, parseSelected } from "./rules.js";
-import { excludeLabelQualifier, reviewedByQualifier, rotatingWindow, searchCandidates, type Candidate } from "../../../src/shared/candidates.js";
+import { excludeLabelQualifier, reviewedByQualifier, rotatingWindow, scanVerdictCandidates, searchCandidates, VERDICT_SCAN_CAP, type Candidate } from "../../../src/shared/candidates.js";
 
 interface PolicyFile extends MergePolicy, VerdictTrustPolicy {
   approvalBodyRegex?: string;
@@ -1132,6 +1132,8 @@ export async function runHybridGate(opts: {
    * head and only while it has no verdict.
    */
   waiting?: Waiting;
+  /** Scheduled pass: also list the PRs whose head carries a quiet verdict check (see scanVerdictCandidates). */
+  verdictScan?: boolean;
 }): Promise<{ evaluated: number; written: number; mergedPr: string; publishedPrs?: number[] }> {
   const { octokit, checksOctokit, owner, repo, checkName, rollout } = opts;
   if (opts.policy.noVerdictConclusion !== undefined && opts.policy.noVerdictConclusion !== "failure" && opts.policy.noVerdictConclusion !== "neutral") {
@@ -1211,6 +1213,21 @@ export async function runHybridGate(opts: {
       // Verdicts reach the gate through the review event regardless.
       core.notice(`could not search for the PRs to evaluate (${(e as Error).message}) — nothing evaluated this tick; the next tick tries again`);
       return { evaluated: 0, written: 0, mergedPr: "" };
+    }
+    // verdict-scan (#66 D): a head whose only verdict is quiet (a check run) has no
+    // bot review for that search to find. Also list the PRs whose head carries a
+    // verdict check. Best effort: a failed scan leaves the search's candidates.
+    if (opts.verdictScan && base.verdictChecks?.length && base.verdictApp) {
+      try {
+        const scan = await scanVerdictCandidates((q, v) => octokit.graphql(q, v), { owner, repo, base: opts.baseBranch, checks: base.verdictChecks, app: base.verdictApp });
+        const known = new Set(found.map((c) => c.number));
+        const extra = scan.candidates.filter((c) => !known.has(c.number));
+        if (scan.truncated) core.notice(`more than ${VERDICT_SCAN_CAP} open PRs: the scan for quiet verdicts read the ${VERDICT_SCAN_CAP} most recently changed`);
+        if (extra.length) core.info(`${extra.length} more open PR(s) carry a quiet verdict on their head`);
+        found = [...found, ...extra].sort((a, b) => a.number - b.number);
+      } catch (e) {
+        core.notice(`could not scan for PRs with a quiet verdict (${(e as Error).message}) — evaluating the reviewed ones only this tick`);
+      }
     }
     prs = windowOfInScope(found.map((c) => ({ number: c.number, draft: c.draft, user: { login: c.author, type: c.authorType }, labels: c.labels.map((name) => ({ name })) })));
     core.info(`${found.length} open PR(s) reviewed by ${botLogin}; evaluating ${prs.length} this tick`);
@@ -1590,6 +1607,7 @@ export async function run(): Promise<void> {
         rotation: Math.floor(Date.now() / (1000 * (parseInt(core.getInput("rotation-period-seconds"), 10) || 300))),
         self: gateRunFromEnv(),
         waiting: waitingFromInputs(core.getInput("waiting-title"), core.getInput("waiting-sha")),
+        verdictScan: core.getInput("verdict-scan").trim() === "true",
       });
       core.setOutput("evaluated", String(r.evaluated));
       core.setOutput("checks-written", String(r.written));
