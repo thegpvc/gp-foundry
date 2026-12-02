@@ -41,6 +41,7 @@ import {
   POSTED_MARKER_PREFIX,
   RULE_VERDICT_MARKER_PREFIX,
   rereviewLabelOf,
+  ruleVerdictPolicyOf,
   VERDICT_DIFF_EXTERNAL_ID_SEP,
   VERDICT_DIFF_MARKER_PREFIX,
   carriesVerdicts,
@@ -51,7 +52,8 @@ import {
   verdictLinesOf,
 } from "./attrs.js";
 import { DISPATCH_FN, postDispatchParts } from "./post-review.js";
-import { appTokenStep, runStep, tokenExpr } from "./steps.js";
+import { appTokenStep, resolveFile, runStep, tokenExpr } from "./steps.js";
+import { policyCheckoutStep } from "./rule-verdicts.js";
 
 /** GitHub's compare diff covers at most this many files; at or past it the diff is not trusted to be whole. */
 export const CARRY_MAX_FILES = 300;
@@ -113,9 +115,29 @@ export function emitSweepCarry(ctx: EmitContext): WorkflowJobFragment | undefine
     // malformed: validate() reports it
   }
 
+  // The policy whose rejections the gate will count: the lane's own policy=, else
+  // the gates' (when they agree). None: the default definition, in the script.
+  const policy = ruleVerdictPolicyOf(node, ctx.nodes ?? []);
+  const policyPath = policy ? resolveFile(ctx, policy) : undefined;
   const steps: StepSpec[] = [];
   const app = appTokenStep(ctx, { "pull-requests": "write", ...(quiet ? { checks: "write" as const } : {}) });
   if (app) steps.push(app);
+  if (policyPath) {
+    steps.push(policyCheckoutStep(ctx, policyPath));
+    steps.push({
+      uses: ctx.actionRef("merge-gate"),
+      id: "rejections",
+      name: "When was each pull request last rejected, by the gate's own rule?",
+      with: {
+        mode: "latest-rejections",
+        prs: `\${{ needs.${input}.outputs.prs }}`,
+        // Reads the PRs' reviews (and comments, where the policy counts them); writes nothing.
+        token: "${{ github.token }}",
+        "policy-path": policyPath,
+        ...(ctx.config.verdicts !== undefined ? { verdicts: [words.approve, words.requestChanges, words.escalate].join(",") } : {}),
+      },
+    });
+  }
   steps.push(
     runStep({
       id: "carry",
@@ -125,6 +147,7 @@ export function emitSweepCarry(ctx: EmitContext): WorkflowJobFragment | undefine
         GH_TOKEN: "${{ github.token }}",
         POST_TOKEN: tokenExpr(ctx),
         PRS: `\${{ needs.${input}.outputs.prs }}`,
+        ...(policyPath ? { REJECTIONS: "${{ steps.rejections.outputs.rejections }}" } : {}),
         NODE: node.id,
         BOT_LOGIN: ctx.config.identity?.bot_login ?? "",
         VERDICT_LINES: verdictLinesOf(ctx.config),
@@ -147,6 +170,8 @@ export function emitSweepCarry(ctx: EmitContext): WorkflowJobFragment | undefine
       },
       run: [
         `set -euo pipefail`,
+        `# Timestamps are compared and sorted as plain bytes.`,
+        `export LC_ALL=C`,
         `# carry_verdicts: a head whose diff is the one this lane's latest verdict was`,
         `# given on gets that verdict restated, and no agent run. Everything else, and`,
         `# every doubt, goes to the agent — with the hash its verdict will record.`,
@@ -234,18 +259,31 @@ export function emitSweepCarry(ctx: EmitContext): WorkflowJobFragment | undefine
         `  if ! grep -qxF -- "$LINE" <<< "$VERDICT_LINES"; then keep "$HASH"; continue; fi`,
         `  if [ "$LINE" = "$APPROVE_LINE" ]; then`,
         `    # An approval is carried only while it is still the last word. The gate takes`,
-        `    # the LATEST verdict, and counts a rejection from anyone: a review that requests`,
-        `    # changes, or a comment-review whose text carries the rejection marker and is`,
-        `    # not itself an approval (and, where a policy counts them, such a PR comment).`,
-        `    # Restated now, the approval would be newer than a rejection that overrode it.`,
+        `    # the LATEST verdict, and counts a rejection from anyone. Restated now, the`,
+        `    # approval would be newer than a rejection that overrode it.`,
+        ...(policyPath
+          ? [
+              `    # Asked of the gate's own code, with the gate's own policy (the step above):`,
+              `    # when the newest rejection it counts on this PR was made. Anything it could`,
+              `    # not establish — no policy, a bad pattern, an unreadable PR — carries nothing.`,
+              `    LAST_REJECTION=$(jq -r --arg n "$NUM" 'if type == "object" then (.[$n] // "unreadable") else "unreadable" end' <<< "\${REJECTIONS:-null}" 2> /dev/null) || LAST_REJECTION="unreadable"`,
+              `    if [ "$LAST_REJECTION" = "unreadable" ]; then`,
+              `      echo "#$NUM: could not establish what followed the approval on $OLD under the merge policy — left to the agent"; keep "$HASH"; continue`,
+              `    fi`,
+              `    if [ -n "$LAST_REJECTION" ] && ! [[ "$LAST_REJECTION" < "$_AT" ]]; then`,
+              `      echo "#$NUM: changes were requested after the approval on $OLD — it is not carried; left to the agent"; keep "$HASH"; continue`,
+              `    fi`,
+            ]
+          : [
+              `    # No merge policy to ask (no gate names one): the gate's DEFAULT definition.`,
         `    export CARRY_AT="$_AT"`,
         `    if ! REJECTED=$(jq -r -s '`,
-        `        [ (add // [])[] | select((.submitted_at // "") > env.CARRY_AT)`,
+        `        [ (add // [])[] | select((.submitted_at // "") >= env.CARRY_AT)`,
         `          | ((.body // "") | gsub("<!--[\\\\s\\\\S]*?-->"; "") | sub("\\\\s+$"; "")) as $v`,
         `          | (.state == "APPROVED" or (.state == "COMMENTED" and (($v | split("\\n") | last // "" | gsub("^[ \\\\t]+|[ \\\\t]+$"; "")) == env.APPROVE_LINE))) as $approval`,
         `          | select(($approval | not) and (.state == "CHANGES_REQUESTED" or (.state == "COMMENTED" and ($v | test("Verdict.*" + env.REJECT_WORD))))) ] | length' <<< "$REVIEWS") \\`,
         `      || ! REJECTING_COMMENTS=$(gh api "repos/$GITHUB_REPOSITORY/issues/$NUM/comments?per_page=100" --paginate | jq -r -s '`,
-        `        [ (add // [])[] | select((.created_at // "") > env.CARRY_AT)`,
+        `        [ (add // [])[] | select((.created_at // "") >= env.CARRY_AT)`,
         `          | ((.body // "") | gsub("<!--[\\\\s\\\\S]*?-->"; "") | sub("\\\\s+$"; "")) as $v`,
         `          | select((($v | split("\\n") | last // "" | gsub("^[ \\\\t]+|[ \\\\t]+$"; "")) != env.APPROVE_LINE) and ($v | test("Verdict.*" + env.REJECT_WORD))) ] | length'); then`,
         `      echo "#$NUM: could not read what followed the approval on $OLD — left to the agent"; keep "$HASH"; continue`,
@@ -253,6 +291,7 @@ export function emitSweepCarry(ctx: EmitContext): WorkflowJobFragment | undefine
         `    if [ "$REJECTED" != "0" ] || [ "$REJECTING_COMMENTS" != "0" ]; then`,
         `      echo "#$NUM: changes were requested after the approval on $OLD — it is not carried; left to the agent"; keep "$HASH"; continue`,
         `    fi`,
+            ]),
         `  fi`,
         ...(rereview
           ? [

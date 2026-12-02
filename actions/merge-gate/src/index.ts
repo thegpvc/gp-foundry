@@ -459,6 +459,62 @@ export function quietVerdictReviews(
   });
 }
 
+/** A review or a PR comment, reduced to what makes it a verdict event. */
+export interface VerdictSource {
+  submitted_at?: string | null;
+  created_at?: string | null;
+  commit_id?: string | null;
+  state?: string | null;
+  body?: string | null;
+  user?: { login?: string | null } | null;
+  author_association?: string | null;
+}
+
+/**
+ * THE definition of an approval and a rejection, for the gate and for anything
+ * that must agree with it (mode latest-rejections). A review is an approval when
+ * it is APPROVED, or COMMENTED with a body matching the approval marker; else a
+ * rejection when it is CHANGES_REQUESTED, or COMMENTED with a body matching the
+ * rejection marker. Approval is tested first. A PR comment (`comments`, passed
+ * only where the policy counts them) is one or the other by its body alone.
+ * Bodies are tested as a reader sees them (visibleBody).
+ */
+export function collectVerdictEvents(
+  reviews: VerdictSource[],
+  comments: VerdictSource[] | undefined,
+  markers: { approval: RegExp; rejection: RegExp },
+): VerdictEvent[] {
+  const out: VerdictEvent[] = [];
+  for (const r of reviews) {
+    if (!r.submitted_at) continue;
+    const who = { author: r.user?.login ?? undefined, authorAssociation: r.author_association ?? undefined, source: "review" as const };
+    const body = visibleBody(r.body);
+    if (isApprovalReview({ state: r.state ?? undefined, body }, markers.approval)) {
+      out.push({ at: r.submitted_at, kind: "approve", sha: r.commit_id ?? undefined, ...who });
+    } else if (r.state === "CHANGES_REQUESTED" || (r.state === "COMMENTED" && body && markers.rejection.test(body))) {
+      out.push({ at: r.submitted_at, kind: "reject", sha: r.commit_id ?? undefined, ...who });
+    }
+  }
+  for (const c of comments ?? []) {
+    if (!c.body || !c.created_at) continue;
+    const who = { author: c.user?.login ?? undefined, authorAssociation: c.author_association ?? undefined, source: "comment" as const };
+    const body = visibleBody(c.body);
+    if (markers.approval.test(body)) out.push({ at: c.created_at, kind: "approve", ...who });
+    else if (markers.rejection.test(body)) out.push({ at: c.created_at, kind: "reject", ...who });
+  }
+  return out;
+}
+
+/**
+ * When the newest rejection the gate would count on this PR was made ("" when
+ * there is none): what `carry_verdicts=` must not carry an approval past.
+ * The gate's own events, the gate's own trust filter.
+ */
+export function latestRejectionAt(reviews: VerdictSource[], comments: VerdictSource[] | undefined, policy: PolicyFile): string {
+  const events = filterCountableVerdicts(collectVerdictEvents(reviews, comments, verdictMarkers(policy)), policy).filter((e) => e.kind === "reject");
+  return events.map((e) => e.at).sort((a, b) => parseTimestamp(a) - parseTimestamp(b)).pop() ?? "";
+}
+
 export async function gatherFacts(
   octokit: Octokit,
   owner: string,
@@ -527,29 +583,14 @@ export async function gatherFacts(
   // Bodies are tested as a reader sees them (visibleBody: HTML comments removed,
   // trailing whitespace trimmed), so an anchored `…$` marker matches a verdict
   // line that ends in a newline OR is followed by the harness's own markers.
-  for (const r of reviews) {
-    if (!r.submitted_at) continue;
-    const who = { author: r.user?.login, authorAssociation: r.author_association, source: "review" as const };
-    const body = visibleBody(r.body);
-    if (isApprovalReview({ state: r.state, body }, bodyRe)) {
-      rawEvents.push({ at: r.submitted_at, kind: "approve", sha: r.commit_id, ...who });
-    } else if (r.state === "CHANGES_REQUESTED" || (r.state === "COMMENTED" && body && rejectRe.test(body))) {
-      rawEvents.push({ at: r.submitted_at, kind: "reject", sha: r.commit_id, ...who });
-    }
-  }
   // Plain issue comments are an approval channel only when a consumer opts in:
   // a comment verdict cannot be bound to a head SHA, and every user who can
   // comment on the PR can write one.
-  if (bodyRe && policy.allowCommentApprovals) {
-    const comments = await octokit.paginate(octokit.rest.issues.listComments, { owner, repo, issue_number: prNumber, per_page: 100 });
-    for (const c of comments) {
-      if (!c.body || !c.created_at) continue;
-      const who = { author: c.user?.login, authorAssociation: c.author_association, source: "comment" as const };
-      const body = visibleBody(c.body);
-      if (bodyRe.test(body)) rawEvents.push({ at: c.created_at, kind: "approve", ...who });
-      else if (rejectRe.test(body)) rawEvents.push({ at: c.created_at, kind: "reject", ...who });
-    }
-  }
+  const comments =
+    bodyRe && policy.allowCommentApprovals
+      ? await octokit.paginate(octokit.rest.issues.listComments, { owner, repo, issue_number: prNumber, per_page: 100 })
+      : undefined;
+  rawEvents.push(...collectVerdictEvents(reviews, comments, { approval: bodyRe, rejection: rejectRe }));
   // Only verdicts from authors this repo trusts reach the integrity rule below —
   // and never a person's approval of their OWN pull request. GitHub refuses a
   // formal APPROVED review from a PR's author, but a COMMENTED review is allowed,
@@ -1542,6 +1583,45 @@ export async function run(): Promise<void> {
     const baseBranch = core.getInput("base-branch") || "main";
     const branchPrefixInput = core.getInput("branch-prefix");
     const dryRun = core.getInput("dry-run") === "true";
+
+    // latest-rejections (#66, carry_verdicts=): not a gate run. For each selected
+    // PR, when the newest rejection THIS policy counts was made — the same events
+    // and markers the gate will apply, so a lane never carries an approval the
+    // gate would then read as newer than a rejection. It only reads. Whatever
+    // cannot be established is "unreadable", which the lane treats as "do not
+    // carry an approval": a missing or unparsable policy, a bad regex, a failed read.
+    if (core.getInput("mode").trim() === "latest-rejections") {
+      const selected = parseSelected(core.getInput("prs"));
+      const out: Record<string, string> = {};
+      let rejectPolicy: PolicyFile;
+      try {
+        rejectPolicy = loadPolicy(policyPath);
+        const words = core.getInput("verdicts").trim();
+        if (words) rejectPolicy.verdictWords = parseVerdictWords(words);
+        verdictMarkers(rejectPolicy); // an invalid rejection_body_regex throws here
+      } catch (e) {
+        core.warning(`merge-gate: the merge policy at ${policyPath} could not be used (${(e as Error).message}) — no approval is carried`);
+        for (const p of selected) out[String(p.number)] = "unreadable";
+        core.setOutput("rejections", JSON.stringify(out));
+        return;
+      }
+      const octokit = github.getOctokit(token);
+      const { owner, repo } = github.context.repo;
+      for (const p of selected) {
+        try {
+          const reviews = await octokit.paginate(octokit.rest.pulls.listReviews, { owner, repo, pull_number: p.number, per_page: 100 });
+          const comments = rejectPolicy.allowCommentApprovals
+            ? await octokit.paginate(octokit.rest.issues.listComments, { owner, repo, issue_number: p.number, per_page: 100 })
+            : undefined;
+          out[String(p.number)] = latestRejectionAt(reviews, comments, rejectPolicy);
+        } catch (e) {
+          core.info(`#${p.number}: could not read its reviews (${(e as Error).message}) — no approval is carried to it`);
+          out[String(p.number)] = "unreadable";
+        }
+      }
+      core.setOutput("rejections", JSON.stringify(out));
+      return;
+    }
 
     // rule-verdicts (#66): not a gate run. Which of the heads a verdict lane
     // selected does the policy already decide? Reads and reports; see rules.ts.
