@@ -12,6 +12,9 @@ import {
   nudgedGatesOf,
   dispatchedSweepsOf,
   sweepStartEventsOf,
+  recheckOnOf,
+  gatePrExpr,
+  WORKFLOW_RUN_PR,
   explainedGatesOf,
   rereviewLabelOf,
   mergeSettingOf,
@@ -463,6 +466,10 @@ export function wire(ir: Harness): WiringPlan {
         // pass (a rotating window over the PRs the bot has reviewed) picks those up.
         triggers.pull_request = { types: [...GATE_PR_EVENTS] };
         triggers.pull_request_review = { types: ["submitted", "dismissed"] };
+        // recheck_on= (#66): …and when a named workflow's run completes, which is
+        // the supported event closest to "CI finished".
+        const recheck = recheckOnOf(node);
+        if (recheck.length) triggers.workflow_run = { workflows: recheck, types: ["completed"] };
       }
     } else {
       for (const e of incoming.get(node.id) ?? []) {
@@ -608,8 +615,15 @@ export function wire(ir: Harness): WiringPlan {
       // collapses to one evaluation of its latest state. The scheduled pass has
       // its own slot and is never cancelled by an event.
       // A nudged gate's dispatch for one PR (inputs.pr) shares that PR's slot.
-      if (prGates.has(node.id)) {
-        const pr = "(github.event.pull_request.number || inputs.pr)";
+      const recheck = recheckOnOf(node);
+      if (recheck.length) {
+        // recheck_on= (#66): a named workflow's run completing for a PR evaluates
+        // that PR. A run with no PR (a fork's, a scheduled one) does nothing; the
+        // scheduled pass covers those.
+        nw.guard = `${nw.guard} || (github.event_name == 'workflow_run' && ${WORKFLOW_RUN_PR} != null)`;
+      }
+      if (prGates.has(node.id) || recheck.length) {
+        const pr = `(${gatePrExpr(node, prGates.has(node.id))})`;
         nw.concurrency = {
           group: `\${{ ${pr} && format('${node.id}-pr-{0}', ${pr}) || '${node.id}' }}`,
           "cancel-in-progress": `\${{ ${pr} && true || false }}`,

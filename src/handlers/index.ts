@@ -37,6 +37,7 @@ import {
   optInLabelOf,
   parseEvaluateCheckName,
   preJobId,
+  gatePrExpr,
   laneFeedJobId,
   skipOf,
   sweepJobNamePrefix,
@@ -863,9 +864,8 @@ function emitSingleGate(ctx: EmitContext, merge: MergeSetting, requiredChecks: s
       // An event run evaluates the one PR it is about; a scheduled run (empty
       // here) is the bounded pass over every PR in scope.
       // A nudged gate (quiet verdicts in the graph) also takes the PR as a dispatch input.
-      "pr-number": nudgedGatesOf(ctx.nodes ?? [], ctx.config).some((g) => g.id === node.id)
-        ? "${{ github.event.pull_request.number || inputs.pr }}"
-        : "${{ github.event.pull_request.number }}",
+      // With recheck_on=, the PR of the workflow run that just completed.
+      "pr-number": `\${{ ${gatePrExpr(node, nudgedGatesOf(ctx.nodes ?? [], ctx.config).some((g) => g.id === node.id))} }}`,
       // explain_on= (#52): a sweep's reason for a head it is not deciding yet.
       ...(explainedGatesOf(ctx.nodes ?? []).some((g) => g.id === node.id)
         ? { "waiting-title": "${{ inputs.reason }}", "waiting-sha": "${{ inputs.reason_sha }}" }

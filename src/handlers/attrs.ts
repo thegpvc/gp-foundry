@@ -25,7 +25,7 @@ export const KNOWN_NODE_ATTRS: ReadonlySet<string> = new Set([
   "permissions", "on_complete_label", "cancel_in_progress", "checkout",
   "title", "harness_ref", "persist_credentials", "repo_guides", "runs_on", "opt_in_label",
   "mode", "merge", "check_name", "requires_review", "post", "post_marker", "quiet_verdicts", "verdict_check", "no_changes_comment", "comment_target", "dispatch",
-  "hold_on_review_requests", "explain_on", "bot_schedule", "merge_bots", "wait_for", "rule_verdicts",
+  "hold_on_review_requests", "explain_on", "bot_schedule", "merge_bots", "wait_for", "rule_verdicts", "recheck_on",
 ]);
 
 /** Every attribute an edge may carry. */
@@ -594,6 +594,54 @@ export function sweepStartEventsOf(node: HarnessNode, inEdges: HarnessEdge[]): s
   }
   if (out.length && !out.includes("ready_for_review")) out.push("ready_for_review");
   return out;
+}
+
+// ── recheck_on= (#66) ────────────────────────────────────────────────────────
+
+/** The PR a completed workflow run belongs to, in a `workflow_run` event (null for a fork's run, a scheduled one). */
+export const WORKFLOW_RUN_PR = "github.event.workflow_run.pull_requests[0].number";
+
+/**
+ * `recheck_on="CI, Lint"` on a single gate: workflow NAMES (their `name:`, as
+ * GitHub's `workflow_run` trigger takes them). When a run of one of them
+ * completes for a pull request, the gate evaluates that PR at once, so a verdict
+ * that landed before CI finished does not wait for the gate's cron. No event
+ * exists for "the head's checks have all concluded"; a workflow finishing is the
+ * supported one that comes closest, and the gate — which judges live state — is
+ * simply asked again each time one does. Throws on a malformed value.
+ */
+export function parseRecheckOn(node: HarnessNode): string[] {
+  const raw = node.attrs.recheck_on;
+  if (raw === undefined) return [];
+  const where = `node '${node.id}': recheck_on=`;
+  if (typeof raw !== "string" || !raw.trim()) throw new Error(`${where} must be a non-empty list of workflow names like "CI, Lint"`);
+  const out: string[] = [];
+  for (const name of raw.split(",").map((s) => s.trim()).filter(Boolean)) {
+    if (/[\u0000-\u001f\u007f]/.test(name)) throw new Error(`${where} '${name}' is not a single-line workflow name`);
+    if (/\.ya?ml$/i.test(name)) throw new Error(`${where} '${name}' is a workflow file — GitHub's workflow_run trigger takes the workflow's name (its \`name:\`), not its file`);
+    if (!out.includes(name)) out.push(name);
+  }
+  if (!out.length) throw new Error(`${where} names no workflow`);
+  return out;
+}
+
+/** parseRecheckOn for emitters: on a scheduled single gate only; malformed reads as off (validate() reports it). */
+export function recheckOnOf(node: HarnessNode): string[] {
+  if (node.type !== "merge-gate" || mergeSettingOf(node) === undefined || node.attrs.schedule === undefined) return [];
+  try {
+    return parseRecheckOn(node);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * The PR a single gate's run is about, as a GitHub expression (no `${{ }}`):
+ * the event's, then (recheck_on=) the completed workflow run's, then (a gate
+ * that takes one by dispatch) the `pr` input. Empty on the scheduled pass.
+ */
+export function gatePrExpr(node: HarnessNode, takesDispatchPr: boolean): string {
+  return ["github.event.pull_request.number", ...(recheckOnOf(node).length ? [WORKFLOW_RUN_PR] : []), ...(takesDispatchPr ? ["inputs.pr"] : [])].join(" || ");
 }
 
 // ── wait_for= (#66) ──────────────────────────────────────────────────────────

@@ -29,6 +29,7 @@ import {
   SWEEP_START_EVENTS,
   sweepStartEventsOf,
   parseWaitFor,
+  parseRecheckOn,
   parseRuleVerdicts,
   ruleVerdictPolicyOf,
   ruleVerdictsOf,
@@ -965,6 +966,34 @@ export function validate(ir: Harness, deps: ValidateDeps = {}): Diagnostic[] {
             hint: "name the checks the verdict depends on (a review bot's, a linter's), not the harness's own",
           });
         }
+      }
+    }
+    if (n.attrs.recheck_on !== undefined) {
+      const at = { node: n.id, line: n.line };
+      let names: string[] | undefined;
+      try {
+        names = parseRecheckOn(n);
+      } catch (e) {
+        diags.push({ level: "error", code: "node.bad-recheck-on", message: (e as Error).message, where: at, hint: `the workflows' names, e.g. recheck_on="CI, Lint"` });
+      }
+      const own = String(n.attrs.title ?? n.attrs.name ?? n.id);
+      if (!names) {
+        // reported above
+      } else if (n.type !== "merge-gate" || mergeSettingOf(n) === undefined || n.attrs.schedule === undefined) {
+        diags.push({
+          level: "error",
+          code: "node.recheck-on-unsupported",
+          message: `recheck_on= on '${n.id}' is not supported here — it re-evaluates a single gate (a merge-gate with merge= and schedule=) when a named workflow's run completes`,
+          where: at,
+        });
+      } else if (names.includes(own)) {
+        // Its own run completing would start it again, for ever.
+        diags.push({
+          level: "error",
+          code: "node.recheck-on-self",
+          message: `recheck_on= on '${n.id}' names the gate's own workflow ('${own}') — every run of the gate would start another`,
+          where: at,
+        });
       }
     }
     if (n.attrs.rule_verdicts !== undefined) {

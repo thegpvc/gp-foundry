@@ -171,6 +171,14 @@ verdict among them), a label, a review request, a new commit, ready for review �
 run a scheduled pass for what has no usable event: CI finishing, a thread resolved,
 fork and Dependabot PRs.
 
+CI finishing has one supported event, for workflows GitHub Actions runs: with
+`recheck_on="CI, Lint"` on the gate node, the workflow also starts on `workflow_run`
+(`completed`) of those workflows, and evaluates the run's pull request
+(`github.event.workflow_run.pull_requests[0]`) at once. So a verdict written before CI
+ended is acted on when CI ends, not at the next tick. A run with no pull request (a
+fork's, a scheduled one) is skipped, and an external CI app raises no such event: the
+scheduled pass still covers both.
+
 The pass looks only at open PRs `bot-login` has reviewed — one search, which returns the
 head SHA, author and labels in the same call — plus dependabot's when the policy runs its
 lane. It evaluates a window of 20 of them per tick that advances once per schedule period
