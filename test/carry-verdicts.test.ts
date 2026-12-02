@@ -120,7 +120,8 @@ if [ "$method" = "POST" ]; then
   if [ -n "$input" ]; then jq -c --arg p "$path" --arg t "$GH_TOKEN" '{path: $p, token: $t, payload: .}' "$input" >> "$WRITES"; else jq -cn --arg p "$path" --arg f "$fields" '{path: $p, fields: $f}' >> "$WRITES"; fi
   echo '{}'; exit 0
 fi
-file="$FIXTURES/$(printf '%s' "$path" | sed 's/[^A-Za-z0-9]/_/g')"
+# jq 1.7 percent-encodes the parentheses of a check name in @uri, jq 1.6 does not: one fixture name for both.
+file="$FIXTURES/$(printf '%s' "$path" | sed 's/%28/(/g; s/%29/)/g; s/[^A-Za-z0-9]/_/g')"
 [ -f "$file" ] || { echo "stub gh: no fixture for $path" >&2; exit 1; }
 if [ -n "$jqe" ]; then jq -r "$jqe" "$file"; else cat "$file"; fi
 `;
