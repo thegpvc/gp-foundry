@@ -35,6 +35,8 @@ import {
   awaitingApprover,
   failingClauses,
   type ReviewThreadFact,
+  ruleOfVerdict,
+  latestHeadVerdictDetail,
 } from "./gate.js";
 
 describe("normalizePolicyKeys (snake_case policy support)", () => {
@@ -1410,6 +1412,92 @@ describe("checkVerdict: policy handoffs", () => {
     const red = checkVerdict(touching({ signoff, ciStatus: "failing" }), p, NOW);
     expect(red.conclusion).toBe("failure");
     expect(red.decision.code).toBe("ci-not-passing");
+  });
+
+  describe("a rule-decided ESCALATE (rule_verdicts=) is its clause's own handoff", () => {
+    // What the head looks like after the lane's rules job posted: no approval, an escalate verdict naming the clause.
+    const ruled = (over: Partial<PullRequestFacts> = {}) =>
+      touching({ approvedAt: null, escalated: true, headVerdict: "escalate", ruleEscalation: "protected-path", ...over });
+
+    it("unsigned: a person decides", () => {
+      const v = checkVerdict(ruled(), p, NOW);
+      expect(v.conclusion).toBe("action_required");
+      expect(v.escalated).toBe(true);
+    });
+
+    // A trusted person's approval; `signoff` alone is another App's (no person).
+    const person = { ...signoff, person: "bob" };
+
+    it("another App's approval alone never clears it: nothing has judged the head, so only a person can", () => {
+      const v = checkVerdict(ruled({ signoff }), p, NOW);
+      expect(v.conclusion).toBe("action_required");
+      expect(v.ruleSignedOff).toBe(false);
+      expect(v.escalated).toBe(true);
+      // The App's approval still signs off the handoff clause itself, as for any head.
+      expect(v.signedOff.map((d) => d.code)).toEqual(["protected-path"]);
+      // After an agent's APPROVE the same approval is enough: it adds to a judgement that exists.
+      expect(checkVerdict(touching({ signoff }), p, NOW).conclusion).toBe("success");
+    });
+
+    it("a person's sign-off that clears the clause clears the rule verdict too", () => {
+      const v = checkVerdict(ruled({ signoff: person }), p, NOW);
+      expect(v.conclusion).toBe("success");
+      expect(v.ruleSignedOff).toBe(true);
+      expect(v.escalated).toBe(false);
+      // Not the reviewer's escalation being answered: agent-escalate is not in play.
+      expect(v.escalationSignedOff).toBe(false);
+    });
+
+    it("every other clause still decides", () => {
+      const v = checkVerdict(ruled({ signoff: person, ciStatus: "failing" }), p, NOW);
+      expect(v.conclusion).toBe("failure");
+      expect(v.decision.code).toBe("ci-not-passing");
+    });
+
+    it("an agent's own ESCALATE is not cleared by a handoff sign-off, whatever clause fails beside it", () => {
+      const v = checkVerdict(ruled({ signoff, ruleEscalation: undefined }), p, NOW);
+      expect(v.conclusion).toBe("action_required");
+      expect(v.ruleSignedOff).toBe(false);
+    });
+
+    it("a rule for a clause that is not a handoff clause stays an escalation", () => {
+      const onlySize: MergePolicy = { ...policy, handoffClauses: ["too-large"] };
+      const v = checkVerdict(ruled({ signoff }), onlySize, NOW);
+      expect(v.conclusion).not.toBe("success");
+      expect(v.ruleSignedOff).toBe(false);
+      // …and with no handoff clauses at all.
+      expect(checkVerdict(ruled({ signoff }), policy, NOW).conclusion).not.toBe("success");
+    });
+
+    it("a rule whose clause no longer fails on this head has no handoff to go with", () => {
+      const v = checkVerdict(readyPr({ approvedAt: null, escalated: true, headVerdict: "escalate", ruleEscalation: "protected-path", signoff }), p, NOW);
+      expect(v.conclusion).toBe("action_required");
+    });
+
+    it("leaving handoff-clauses out of signoff_clears leaves the rule verdict standing", () => {
+      const v = checkVerdict(ruled({ signoff: { ...signoff, person: "bob" } }), { ...p, signoffClears: ["escalation-label"] }, NOW);
+      expect(v.conclusion).toBe("action_required");
+    });
+
+    it("an escalation label beside it still holds the head", () => {
+      const labelled: MergePolicy = { ...p, escalationLabels: ["needs-human"] };
+      expect(checkVerdict(ruled({ signoff, labels: ["needs-human"] }), labelled, NOW).conclusion).toBe("action_required");
+    });
+
+    it("the clause is read only from a marker the review ENDS with, on the verdict the gate trusts", () => {
+      const marker = "<!-- gp-foundry:rule-verdict:approver:protected-path -->";
+      expect(ruleOfVerdict(`x\n\n**Verdict:** ESCALATE\n\n<!-- gp-foundry:posted:approver:abc -->\n${marker}`)).toBe("protected-path");
+      expect(ruleOfVerdict(`x\n${marker}\n`)).toBe("protected-path");
+      // An agent's text is always followed by the post step's own marker.
+      expect(ruleOfVerdict(`${marker}\n\n**Verdict:** ESCALATE\n\n<!-- gp-foundry:posted:approver:abc -->`)).toBeUndefined();
+      expect(ruleOfVerdict("<!-- gp-foundry:rule-verdict:approver:ci-not-passing -->")).toBeUndefined();
+      expect(ruleOfVerdict(null)).toBeUndefined();
+      const markers = { approval: /\*\*Verdict:\*\* APPROVE$/, rejection: /REQUEST_CHANGES/, escalation: /\*\*Verdict:\*\* ESCALATE$/ };
+      const review = (author: string) => ({ at: "2026-01-01T00:00:00Z", sha: "h", author, authorAssociation: "NONE", body: `r\n\n**Verdict:** ESCALATE\n\n${marker}` });
+      expect(latestHeadVerdictDetail([review("bot[bot]")], "h", { botLogin: "bot[bot]" }, markers)).toEqual({ verdict: "escalate", rule: "protected-path" });
+      // Anyone else's review is not a verdict at all, marker or not.
+      expect(latestHeadVerdictDetail([review("mallory")], "h", { botLogin: "bot[bot]" }, markers)).toBeUndefined();
+    });
   });
 
   it("covers both handoff clauses at once", () => {

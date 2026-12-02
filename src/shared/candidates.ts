@@ -142,6 +142,87 @@ export async function searchCandidates(
   return [...byNumber.values()].sort((a, b) => a.number - b.number);
 }
 
+const VERDICT_SCAN = `query($owner: String!, $repo: String!, $base: String, $check: String!, $cursor: String) {
+  repository(owner: $owner, name: $repo) {
+    pullRequests(states: OPEN, baseRefName: $base, first: 50, after: $cursor, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        number title headRefOid baseRefName isDraft updatedAt
+        author { __typename login }
+        labels(first: 50) { nodes { name } }
+        reviewRequests { totalCount }
+        commits(last: 1) { nodes { commit { oid checkSuites(first: 5, filterBy: {checkName: $check}) { nodes { app { slug } } } } } }
+      }
+    }
+  }
+}`;
+
+interface ScanPage {
+  repository: {
+    pullRequests: {
+      pageInfo: { hasNextPage: boolean; endCursor: string | null };
+      nodes: (NonNullable<SearchPage["search"]["nodes"][number]> & {
+        commits?: { nodes: ({ commit?: { oid?: string; checkSuites?: { nodes: ({ app?: { slug?: string } | null } | null)[] } | null } } | null)[] };
+      } | null)[];
+    };
+  } | null;
+}
+
+/** How many open PRs one verdict scan reads (newest-changed first); beyond it the scan says so. */
+export const VERDICT_SCAN_CAP = 500;
+
+/**
+ * Open PRs into `base` whose HEAD carries one of the named verdict checks,
+ * from the harness App (#66 D). A quiet verdict is a check run, and a PR whose
+ * only verdict is quiet has no bot review for the `reviewed-by:` search to find;
+ * GitHub has no search by check name, so this pages the open PRs with one
+ * query per 50 — the head's check suites filtered to the check's name — instead
+ * of a read per PR. Narrows only: the caller judges each head on live state.
+ * Throws when a query fails; `truncated` when there were more than the cap.
+ */
+export async function scanVerdictCandidates(
+  graphql: GraphqlFn,
+  o: { owner: string; repo: string; base?: string; checks: string[]; app: string },
+): Promise<{ candidates: Candidate[]; truncated: boolean }> {
+  const byNumber = new Map<number, Candidate>();
+  let truncated = false;
+  for (const check of o.checks) {
+    let cursor: string | null = null;
+    for (let read = 0; ; read += 50) {
+      if (read >= VERDICT_SCAN_CAP) {
+        truncated = true;
+        break;
+      }
+      const r: ScanPage = await graphql<ScanPage>(VERDICT_SCAN, { owner: o.owner, repo: o.repo, base: o.base ?? null, check, cursor });
+      const page = r.repository?.pullRequests;
+      if (!page) break;
+      for (const n of page.nodes) {
+        if (!n || n.number === undefined || !n.headRefOid) continue;
+        const head = n.commits?.nodes?.[0]?.commit;
+        // The suites on the head itself, from the harness App: any other app's run of that name is not a verdict.
+        if (!head || head.oid !== n.headRefOid) continue;
+        if (!(head.checkSuites?.nodes ?? []).some((s) => (s?.app?.slug ?? "").toLowerCase() === o.app.toLowerCase())) continue;
+        const login = n.author?.login ?? "";
+        byNumber.set(n.number, {
+          number: n.number,
+          sha: n.headRefOid,
+          base: n.baseRefName ?? "",
+          author: n.author?.__typename === "Bot" && login && !login.endsWith("[bot]") ? `${login}[bot]` : login,
+          authorType: n.author?.__typename ?? "",
+          draft: !!n.isDraft,
+          labels: (n.labels?.nodes ?? []).map((l) => l.name),
+          requested: n.reviewRequests?.totalCount ?? 0,
+          updatedAt: Date.parse(n.updatedAt ?? "") || 0,
+          ...(n.title !== undefined ? { title: n.title } : {}),
+        });
+      }
+      if (!page.pageInfo.hasNextPage) break;
+      cursor = page.pageInfo.endCursor;
+    }
+  }
+  return { candidates: [...byNumber.values()].sort((a, b) => a.number - b.number), truncated };
+}
+
 /**
  * Round-robin by author: each author's oldest PR first, then each author's
  * second oldest, and so on, so one author with hundreds of open PRs takes one

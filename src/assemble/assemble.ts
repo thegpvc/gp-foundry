@@ -18,7 +18,7 @@ import type {
 } from "../ir/types.js";
 import { isUsesStep } from "../ir/types.js";
 import { emitFanIn, emitNode } from "../handlers/index.js";
-import { emitBotPassMark, emitBotPassSelect, emitPostJobs, emitPreJob } from "../handlers/prejob.js";
+import { emitBotPassMark, emitBotPassSelect, emitMidJobs, emitPostJobs, emitPreJob } from "../handlers/prejob.js";
 import { detectDiamonds } from "../wiring/diamond.js";
 import { IMMUTABLE_PATHS_AWK } from "../shared/immutable-paths.js";
 import { releaseTag } from "../shared/version.js";
@@ -191,6 +191,7 @@ export function assemble(
     actionRef,
     nodeById: (id: string) => byId.get(id),
     nodes: ir.nodes,
+    edges: ir.edges,
     specDir,
     specFile: (ir.sourcePath ?? "harness.dot").split(/[\\/]/).pop() || "harness.dot",
     roleTools: extra.roleTools,
@@ -267,7 +268,12 @@ export function assemble(
     // handler sets that `if:`), so a guard the wiring skips skips the lane too.
     const pre = emitPreJob(mkCtx(node));
     const jobs: Record<string, unknown> = pre
-      ? { [pre.jobId]: fragmentToJob(pre, node, nw.guard), [fragment.jobId]: fragmentToJob(fragment, node) }
+      ? {
+          [pre.jobId]: fragmentToJob(pre, node, nw.guard),
+          // Jobs between the select job and the lane (rule_verdicts=); none: as before.
+          ...Object.fromEntries(emitMidJobs(mkCtx(node)).map((mid) => [mid.jobId, fragmentToJob(mid, node)])),
+          [fragment.jobId]: fragmentToJob(fragment, node),
+        }
       : { [fragment.jobId]: fragmentToJob(fragment, node, nw.guard) };
     for (const post of emitPostJobs(mkCtx(node))) jobs[post.jobId] = fragmentToJob(post, node);
     // rollout.bot_authors: the lane's scheduled bot pass, in the same workflow —

@@ -118,8 +118,17 @@ labels:
 # What that sign-off clears (the gate's check only). Default: the handoff clauses.
 # Add `agent-escalate` and a trusted person's formal approval of the head also answers
 # the reviewer's ESCALATE on it: the check stops saying "a human decides" once one has,
-# and names who. Every other clause still decides, and the gate itself never merges
-# such a head. Add `escalation-label` to let it clear an escalation label too.
+# and names who. That person's sign-off also clears `protected-path` and `too-large` on
+# that head: the path or the size is what it was escalated for. Only on a head whose
+# escalation a person signed off — on a head the reviewer APPROVEd, rejected or has not
+# judged, those two rules still fail, whoever approves. So you do not need to list
+# them under handoff_clauses for this, and listing them there is the looser choice
+# (any sign-off, another App's included, clears a handoff on any verdict).
+# Every other clause still decides, and the gate itself never merges such a head.
+# Add `escalation-label` to let a person's sign-off clear an escalation label too.
+# That clears the label's own hold only: the two rules above are cleared by the
+# sign-off of an ESCALATE verdict (`agent-escalate`), never by a label on a head the
+# reviewer did not escalate.
 # signoff_clears: [handoff-clauses, agent-escalate]
 #
 # Who may sign off (a person's association with the repo). Unset: the

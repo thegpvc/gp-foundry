@@ -82,7 +82,30 @@ inputs:
       No default here, so the action can tell whether a workflow set it: when
       neither `mode` nor `merge` is given, the gate runs as "merge". Do not set
       it together with `merge`.
+      "rule-verdicts" is not a gate run at all: for the heads in `prs`, report
+      which ones a rule in `rules` already decides under the policy (see those
+      inputs). It reads pull requests and writes nothing; `token` needs only
+      `pull-requests: read`.
+      "latest-rejections" is not a gate run either: for the heads in `prs`,
+      report when the newest rejection this policy counts was made on each PR
+      (output `rejections`). The gate's own definition — its markers, the
+      policy's `rejection_body_regex` and `allow_comment_approvals` — so a lane
+      with carry_verdicts= never restates an approval past a rejection the gate
+      would count. Read-only; `token` needs only `pull-requests: read`.
     required: false
+  rules:
+    description: >
+      Mode rule-verdicts: the policy clauses that decide a verdict without the
+      lane's agent, comma-separated: `protected-path`, `too-large`. The compiler
+      writes it from `rule_verdicts=`.
+    required: false
+    default: ""
+  prs:
+    description: >
+      Mode rule-verdicts: the heads the lane's select job chose, as its JSON
+      list (each entry has at least `number` and `sha`). Data, never evaluated.
+    required: false
+    default: ""
   merge:
     description: >
       The single gate. "off": judge every PR in scope and publish the result as
@@ -156,6 +179,39 @@ inputs:
       verdict checks count.
     required: false
     default: ""
+  lane-checks:
+    description: >
+      Newline-separated job names of the harness's own lanes whose check runs on
+      a head are not CI: an exact name, or a prefix ending in `*`. The compiler
+      writes it for every verdict sweep a pull_request event starts (its select,
+      rules, carry, mark and explain jobs, and `<node> #*` for the lane's own).
+      Such a run is left out of the CI rollup and the required-checks test in
+      every state — in progress, cancelled, failed or successful — but only when
+      the `github-actions` app wrote it AND its workflow run is of one of
+      `lane-workflows`. Empty: off.
+    required: false
+    default: ""
+  lane-workflows:
+    description: >
+      With `lane-checks`: newline-separated workflow files
+      (`.github/workflows/<node>.yml`) of those lanes. A check run named like a
+      lane job is left out only when its workflow run is of one of these files
+      (one read per workflow run, with the checks token or `actions-token`;
+      needs `actions: read`), so a CI job that merely shares the name still
+      counts. A run whose workflow cannot be read counts as CI. The compiler
+      writes it.
+    required: false
+    default: ""
+  verdict-scan:
+    description: >
+      With `merge` and `verdict-checks`, on the scheduled pass: "true" also lists
+      the open PRs whose head carries a verdict check from `verdict-app`, beside
+      the search for PRs the bot has reviewed — a PR whose only verdict is quiet
+      has no bot review to be found by. One paged query over the open PRs (the
+      500 most recently changed). The compiler sets it when a lane with
+      quiet_verdicts has no requires_review. Default: off.
+    required: false
+    default: "false"
   rereview-label:
     description: >
       With `merge`: the label that asks for a fresh review and verdict on the
@@ -219,6 +275,19 @@ inputs:
     default: "false"
 
 outputs:
+  rule-decided:
+    description: >
+      Mode rule-verdicts: the entries of `prs` a rule decides, as a JSON list,
+      each with `rule` (the clause) and `reason` (one sentence that quotes only
+      the policy, never a file path) added.
+  rejections:
+    description: >
+      Mode latest-rejections: a JSON object, PR number to the time (ISO 8601) of
+      the newest rejection the policy counts on that PR, "" when there is none,
+      or "unreadable" when it could not be established (the policy file is
+      missing or invalid, a regex does not compile, the PR could not be read).
+  rule-remaining:
+    description: "Mode rule-verdicts: the entries of `prs` no rule decides (or that could not be read), unchanged: the lane's agent decides them."
   published-prs:
     description: >
       With `merge`: comma-separated numbers of the PRs whose result this run

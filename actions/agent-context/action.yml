@@ -75,9 +75,24 @@ inputs:
     description: "With `verdict-checks`: the harness App's slug, the only app whose verdict checks count."
     required: false
     default: ""
+  review-md-dir:
+    description: >-
+      Optional directory to read the repository's REVIEW.md from (the files its
+      `@file` lines include, and the REVIEW.md of each subdirectory the pull request
+      changes a file under), resolved as Claude Code Review resolves it. The
+      compiler passes the base-ref harness checkout for a pr-review lane, never the
+      PR's working tree: a pull request must not rewrite the instructions it is
+      reviewed under. Empty (default) reads nothing.
+    required: false
+    default: ""
 outputs:
   context-file:
     description: Path to the formatted context file
+  review-md-file:
+    description: >-
+      With `review-md-dir`: path to the REVIEW.md prompt section (a fixed preamble,
+      then the resolved instructions), for run-agent's `review-md-file`. Empty when
+      there is no REVIEW.md or a documented limit skipped it.
 
 runs:
   using: node24

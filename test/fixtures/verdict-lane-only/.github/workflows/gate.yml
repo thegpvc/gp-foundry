@@ -1,0 +1,98 @@
+# GENERATED FROM harness.dot — DO NOT EDIT.
+# Edit harness.dot / roles / foundry.config.yaml and run `gp-foundry build`.
+name: gate
+"on":
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "Evaluate just this PR (a quiet verdict's nudge); empty: the full pass"
+        required: false
+        type: string
+      reason:
+        description: "With pr: why the approver has no verdict yet, shown on a head that has none"
+        required: false
+        type: string
+      reason_sha:
+        description: "With reason: the head it was given for"
+        required: false
+        type: string
+  pull_request:
+    types:
+      - synchronize
+      - reopened
+      - ready_for_review
+      - labeled
+      - unlabeled
+      - review_requested
+      - review_request_removed
+  pull_request_review:
+    types:
+      - submitted
+      - dismissed
+  workflow_run:
+    workflows:
+      - CI
+    types:
+      - completed
+concurrency:
+  group: ${{ (github.event.pull_request.number || (github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow_run.pull_requests[0].number) || inputs.pr) && format('gate-pr-{0}', (github.event.pull_request.number || (github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow_run.pull_requests[0].number) || inputs.pr)) || github.event_name == 'workflow_run' && format('gate-noop-{0}', github.run_id) || 'gate' }}
+  cancel-in-progress: ${{ (github.event.pull_request.number || (github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow_run.pull_requests[0].number) || inputs.pr) && true || false }}
+permissions:
+  contents: read
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event.pull_request.state == 'open' && github.event.pull_request.base.ref == 'main' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.draft == false && (github.event.pull_request.user.type != 'Bot' || github.event.pull_request.user.login == 'agent-app[bot]')) || (github.event_name == 'workflow_run' && (github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow_run.pull_requests[0].number))
+    permissions:
+      contents: read
+      actions: read
+    timeout-minutes: 10
+    steps:
+      - name: Mint app token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ secrets.AGENT_APP_ID }}
+          private-key: ${{ secrets.AGENT_APP_PRIVATE_KEY }}
+          permission-contents: read
+          permission-pull-requests: read
+          permission-checks: write
+          permission-issues: write
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          token: ${{ github.token }}
+          ref: main
+          persist-credentials: false
+      - name: Evaluate merge gate (publish check, never merge)
+        uses: thegpvc/gp-foundry/actions/merge-gate@fixture-ref
+        with:
+          merge: "off"
+          check-name: gp-foundry/approval (gate)
+          job-check-name: gate
+          gate-workflow: .github/workflows/gate.yml
+          token: ${{ steps.app-token.outputs.token }}
+          checks-token: ${{ steps.app-token.outputs.token }}
+          check-app: ${{ steps.app-token.outputs.app-slug }}
+          policy-path: .github/agents/policy/merge.yaml
+          base-branch: main
+          verdict-checks: gp-foundry/verdict (approver)
+          verdict-app: agent-app
+          lane-checks: |-
+            approver select
+            approver rules
+            approver carry
+            approver mark
+            approver explain
+            approver #*
+          lane-workflows: .github/workflows/approver.yml
+          verdict-scan: "true"
+          bot-login: agent-app[bot]
+          rereview-label: re-review
+          pr-number: ${{ github.event.pull_request.number || (github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow_run.pull_requests[0].number) || inputs.pr }}
+          waiting-title: ${{ inputs.reason }}
+          waiting-sha: ${{ inputs.reason_sha }}
+          rotation-period-seconds: "600"
+          time-budget-seconds: "480"

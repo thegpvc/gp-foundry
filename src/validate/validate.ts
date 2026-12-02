@@ -23,6 +23,20 @@ import {
   parseMergeSetting,
   publishesCheck,
   isSweep,
+  isSweepStartEdge,
+  isRedundantScheduleEdge,
+  addedEvents,
+  SWEEP_START_EVENTS,
+  sweepStartEventsOf,
+  parseWaitFor,
+  carriesVerdicts,
+  parseRecheckOn,
+  parseRuleVerdicts,
+  ruleVerdictPolicyOf,
+  ruleVerdictsOf,
+  sweptCheckName,
+  sweepFailedCheckName,
+  sweepIdleCheckName,
   quietVerdictsRaw,
   dispatchRaw,
   mergeSettingOf,
@@ -108,6 +122,44 @@ export function validate(ir: Harness, deps: ValidateDeps = {}): Diagnostic[] {
       if (!KNOWN_EDGE_ATTRS.has(k)) {
         unknownAttr(k, KNOWN_EDGE_ATTRS, `edge '${e.from} -> ${e.to}'`, { edge: [e.from, e.to], line: e.line });
       }
+    }
+  }
+
+  // A trigger edge into a scheduled node (#66). Such a node runs on its cron and
+  // on dispatch; an `on=` edge into it used to compile cleanly and add no
+  // trigger, so the lane the graph shows starting on a push started only on the
+  // cron. The one supported case: a pull request opening, moving or leaving
+  // draft starts a sweep for that PR. (`when=`-only edges into a scheduled node
+  // are the graph's record of a handoff and never were triggers.)
+  for (const e of ir.edges) {
+    const target = byId.get(e.to);
+    if (!target || target.attrs.schedule === undefined || !e.on || isRedundantScheduleEdge(e)) continue;
+    if (isSweepStartEdge(target, e) && !diamondMembers.has(target.id)) continue;
+    const where = { edge: [e.from, e.to] as [string, string], line: e.line };
+    if (isSweep(target)) {
+      const bad = addedEvents(e).filter((ev) => !SWEEP_START_EVENTS.has(ev));
+      diags.push({
+        level: "error",
+        code: "edge.trigger-ignored",
+        message: bad.length
+          ? `edge '${e.from} -> ${e.to}': on="${bad.join(", ")}" cannot start the sweep '${e.to}' — it would be silently ignored`
+          : `edge '${e.from} -> ${e.to}': when="${e.when}" on an edge that starts the sweep '${e.to}' is not supported — the edge would be silently ignored`,
+        where,
+        hint: `a sweep is started for one PR by on="pull_request.opened, pull_request.synchronize, pull_request.ready_for_review" (no when=); anything else reaches it through its schedule or another node's dispatch=`,
+      });
+    } else {
+      diags.push({
+        level: "error",
+        code: "edge.trigger-ignored",
+        message: `edge '${e.from} -> ${e.to}': on="${e.on}" adds no trigger — '${e.to}' has schedule=, so it runs on its cron and on dispatch only, and the edge would be silently ignored`,
+        where,
+        hint:
+          target.type === "merge-gate" && mergeSettingOf(target) !== undefined
+            ? "a single gate (merge=) already evaluates a PR on its own events (reviews, labels, pushes); drop on= from the edge"
+            : target.type === "merge-gate"
+              ? `a merge gate with schedule= polls on its cron and hears no PR events; drop on= from the edge (a single gate, merge="off" or "agent-only", evaluates a PR on its events)`
+            : `drop on= from the edge (or schedule= from '${e.to}'); only a select="sweep" lane can be started by a pull_request event as well as its schedule`,
+      });
     }
   }
 
@@ -502,6 +554,19 @@ export function validate(ir: Harness, deps: ValidateDeps = {}): Diagnostic[] {
         bad("node.repo-guides-unsupported", `repo_guides= on '${n.id}' (type ${n.type}) does not apply — this node runs no agent`);
       }
     }
+    if (n.attrs.review_md !== undefined) {
+      if (typeof n.attrs.review_md !== "boolean") {
+        bad("node.bad-review-md", `review_md= on '${n.id}' must be true or false, got ${JSON.stringify(n.attrs.review_md)}`);
+      } else if (n.type !== "pr-review") {
+        bad("node.review-md-unsupported", `review_md= on '${n.id}' (type ${n.type}) does not apply — only a pr-review lane reads REVIEW.md`);
+      } else if (n.attrs.review_md && n.attrs.harness_ref === "head") {
+        bad(
+          "node.review-md-needs-base",
+          `review_md=true on '${n.id}' with harness_ref="head": REVIEW.md is read from the base ref's checkout only, so a pull request cannot rewrite the instructions it is reviewed under`,
+          "drop harness_ref=\"head\"",
+        );
+      }
+    }
     if (n.attrs.cancel_in_progress !== undefined) {
       if (typeof n.attrs.cancel_in_progress !== "boolean") {
         diags.push({
@@ -597,7 +662,7 @@ export function validate(ir: Harness, deps: ValidateDeps = {}): Diagnostic[] {
             where: { node: n.id, line: n.line },
             hint: isEvaluateGate(n)
               ? "keep draft, bot-author and label:<key>"
-              : "a sweep already skips a head it has run on; keep draft, bot-author and label:<key>",
+              : "a sweep already skips a head it has run on; keep draft, bot-author and label:<key> — to restate a verdict across an unchanged diff, set carry_verdicts=true",
           });
         }
       } else if (!eventDrivenPrLane) {
@@ -658,6 +723,21 @@ export function validate(ir: Harness, deps: ValidateDeps = {}): Diagnostic[] {
           hint: "set identity.bot_login in foundry.config.yaml to the login that posts the verdict",
         });
       }
+    }
+    if (
+      n.attrs.wait_for === undefined &&
+      !diamondMembers.has(n.id) &&
+      sweepStartEventsOf(n, ir.edges.filter((e) => e.to === n.id)).length
+    ) {
+      // Not an error: the scheduled sweep still decides the head. But the run the
+      // event starts will rarely decide anything, which is not what the edge suggests.
+      diags.push({
+        level: "warning",
+        code: "node.sweep-start-waits-for-ci",
+        message: `'${n.id}' is started by pull_request events but has no wait_for=: a sweep selects a head only once every check run on it has concluded, so the run a push starts usually finds CI still running and decides nothing — the verdict then waits for the schedule`,
+        where: { node: n.id, line: n.line },
+        hint: `name the checks the verdict depends on, e.g. wait_for="review-bot?300" — the event's run then waits for just those and leaves the rest of CI to the gate`,
+      });
     }
     if (n.attrs.post !== undefined) {
       if (n.attrs.post !== "review") {
@@ -804,12 +884,15 @@ export function validate(ir: Harness, deps: ValidateDeps = {}): Diagnostic[] {
           message: `quiet_verdicts= on '${n.id}' needs App auth with identity.bot_login set to the App's bot (\`<app>[bot]\`): the verdict is a check run the App owns, and only the App's runs count`,
           where: at,
         });
-      } else if (!sweepRequiresReview(n)) {
+      } else if (!sweepRequiresReview(n) && !ir.nodes.some((g) => g.type === "merge-gate" && mergeSettingOf(g) !== undefined)) {
+        // A single gate finds such a PR itself (#66 D): its scheduled pass also
+        // lists the PRs whose head carries the verdict check. Only without one
+        // is there nothing to find it.
         diags.push({
           level: "warning",
           code: "node.quiet-verdicts-unfindable",
-          message: `quiet_verdicts= on '${n.id}' without requires_review=true: a PR whose only bot verdict is quiet leaves no bot review, so the gate's scheduled pass (which finds PRs by \`reviewed-by:\`) cannot find it — it relies on the dispatch after the verdict alone`,
-          hint: "set requires_review=true so a reviewer lane's review precedes the verdict",
+          message: `quiet_verdicts= on '${n.id}' without requires_review=true, and no single gate (merge=) in the graph: a PR whose only bot verdict is quiet leaves no bot review, and nothing lists PRs by their verdict check`,
+          hint: "add a single gate (merge=), whose scheduled pass looks for the verdict check, or set requires_review=true so a reviewer lane's review precedes the verdict",
           where: at,
         });
       }
@@ -847,6 +930,148 @@ export function validate(ir: Harness, deps: ValidateDeps = {}): Diagnostic[] {
           code: "node.requires-review-unsupported",
           message: `requires_review= on '${n.id}' is not supported here — it narrows the heads a select="sweep" lane picks`,
           where: { node: n.id, line: n.line },
+        });
+      }
+    }
+    if (n.attrs.wait_for !== undefined) {
+      const at = { node: n.id, line: n.line };
+      let specs: ReturnType<typeof parseWaitFor> = [];
+      let parsed = false;
+      try {
+        specs = parseWaitFor(n);
+        parsed = true;
+      } catch (e) {
+        diags.push({
+          level: "error",
+          code: "node.bad-wait-for",
+          message: (e as Error).message,
+          where: at,
+          hint: `comma-separated check-run names, each with an optional ?<seconds> grace to appear — e.g. wait_for="review-bot, lint / eslint?300"`,
+        });
+      }
+      if (parsed && (!isSweep(n) || diamondMembers.has(n.id))) {
+        // An error, not an "ignored" warning: the lane would wait for all of CI
+        // (or for nothing) where its author said which checks it waits for.
+        diags.push({
+          level: "error",
+          code: "node.wait-for-unsupported",
+          message: `wait_for= on '${n.id}' is not supported here — it names the checks a select="sweep" lane waits for before it selects a head`,
+          where: at,
+          hint: `on an event-driven lane, gates="<check>" waits for a check inside the lane's job`,
+        });
+      } else if (parsed) {
+        // A check that itself waits on this lane's verdict can never report first.
+        const own = new Map<string, string>([
+          [sweptCheckName(n), "the sweep's own record of a head it has decided"],
+          [sweepFailedCheckName(n), "the sweep's own record of a failed run"],
+          [sweepIdleCheckName(n), "the sweep's own record of a run without a verdict"],
+        ]);
+        if (n.attrs.quiet_verdicts !== undefined) own.set(verdictCheckName(n), "the check this lane delivers its own verdict as");
+        for (const g of ir.nodes) {
+          if (g.type !== "merge-gate" || !publishesCheck(g)) continue;
+          own.set(String(g.attrs.check_name ?? `gp-foundry/approval (${g.id})`).trim(), `the check the gate '${g.id}' publishes, which waits for this lane's verdict`);
+        }
+        for (const s of specs) {
+          const why = own.get(s.name);
+          if (!why) continue;
+          diags.push({
+            level: "error",
+            code: "node.wait-for-own-check",
+            message: `wait_for= on '${n.id}' names '${s.name}', ${why} — the lane would wait on a check that waits on it`,
+            where: at,
+            hint: "name the checks the verdict depends on (a review bot's, a linter's), not the harness's own",
+          });
+        }
+      }
+    }
+    if (n.attrs.recheck_on !== undefined) {
+      const at = { node: n.id, line: n.line };
+      let names: string[] | undefined;
+      try {
+        names = parseRecheckOn(n);
+      } catch (e) {
+        diags.push({ level: "error", code: "node.bad-recheck-on", message: (e as Error).message, where: at, hint: `the workflows' names, e.g. recheck_on="CI, Lint"` });
+      }
+      const own = String(n.attrs.title ?? n.attrs.name ?? n.id);
+      if (!names) {
+        // reported above
+      } else if (n.type !== "merge-gate" || mergeSettingOf(n) === undefined || n.attrs.schedule === undefined) {
+        diags.push({
+          level: "error",
+          code: "node.recheck-on-unsupported",
+          message: `recheck_on= on '${n.id}' is not supported here — it re-evaluates a single gate (a merge-gate with merge= and schedule=) when a named workflow's run completes`,
+          where: at,
+        });
+      } else if (names.includes(own)) {
+        // Its own run completing would start it again, for ever.
+        diags.push({
+          level: "error",
+          code: "node.recheck-on-self",
+          message: `recheck_on= on '${n.id}' names the gate's own workflow ('${own}') — every run of the gate would start another`,
+          where: at,
+        });
+      }
+    }
+    if (n.attrs.carry_verdicts !== undefined) {
+      const at = { node: n.id, line: n.line };
+      if (typeof n.attrs.carry_verdicts !== "boolean") {
+        diags.push({ level: "error", code: "node.bad-carry-verdicts", message: `carry_verdicts= on '${n.id}' must be true or false, got ${JSON.stringify(n.attrs.carry_verdicts)}`, where: at });
+      } else if (!(postsReview(n) && isSweep(n)) || diamondMembers.has(n.id)) {
+        diags.push({
+          level: "error",
+          code: "node.carry-verdicts-unsupported",
+          message: `carry_verdicts= on '${n.id}' needs a verdict lane: a pr-review sweep (select="sweep") with post="review" — the carried verdict is posted for the lane by a workflow step`,
+          where: at,
+          hint: `on an event-driven review lane, skip="unchanged-diff" carries the review across an unchanged diff`,
+        });
+      } else if (n.attrs.carry_verdicts === true && !ir.config.identity?.bot_login) {
+        // Without a login to hold the earlier verdict to, anyone's review could supply one.
+        diags.push({
+          level: "error",
+          code: "node.carry-verdicts-needs-bot-login",
+          message: `carry_verdicts= on '${n.id}' carries only a verdict the harness's own identity wrote, but identity.bot_login is unset`,
+          where: at,
+          hint: "set identity.bot_login in foundry.config.yaml to the login that posts the verdicts",
+        });
+      }
+    }
+    if (n.attrs.rule_verdicts !== undefined) {
+      const at = { node: n.id, line: n.line };
+      let parsed = false;
+      try {
+        parseRuleVerdicts(n);
+        parsed = true;
+      } catch (e) {
+        diags.push({ level: "error", code: "node.bad-rule-verdicts", message: (e as Error).message, where: at, hint: `e.g. rule_verdicts="protected-path, too-large"` });
+      }
+      const gatePolicies = [...new Set(ir.nodes.filter((g) => g.type === "merge-gate" && g.files.policy).map((g) => g.files.policy!))];
+      if (!parsed) {
+        // reported above
+      } else if (!(postsReview(n) && isSweep(n)) || diamondMembers.has(n.id)) {
+        diags.push({
+          level: "error",
+          code: "node.rule-verdicts-unsupported",
+          message: `rule_verdicts= on '${n.id}' needs a verdict lane: a pr-review sweep (select="sweep") with post="review" — the verdict is posted for the lane by a workflow step, which only such a lane has`,
+          where: at,
+        });
+      } else if (!ruleVerdictPolicyOf(n, ir.nodes)) {
+        diags.push({
+          level: "error",
+          code: "node.rule-verdicts-no-policy",
+          message: gatePolicies.length
+            ? `rule_verdicts= on '${n.id}': the graph's merge gates name different policies (${gatePolicies.join(", ")}), so which one decides is not clear`
+            : `rule_verdicts= on '${n.id}': there is no merge policy to decide by — no merge-gate in the graph names one`,
+          where: at,
+          hint: `set policy="<the gate's policy file>" on '${n.id}'`,
+        });
+      } else if (n.files.policy && gatePolicies.length && !gatePolicies.includes(n.files.policy)) {
+        // The lane would escalate by one rule book while the gate enforces another.
+        diags.push({
+          level: "error",
+          code: "node.rule-verdicts-policy-mismatch",
+          message: `rule_verdicts= on '${n.id}' decides by policy="${n.files.policy}", which no merge gate enforces (${gatePolicies.join(", ")}) — a rule-decided verdict must restate a rule the gate applies`,
+          where: at,
+          hint: `drop policy= from '${n.id}' to use the gate's, or name the same file`,
         });
       }
     }
@@ -1133,7 +1358,7 @@ export function validate(ir: Harness, deps: ValidateDeps = {}): Diagnostic[] {
       // scheduled lanes push to the base branch through the same strip-and-push
       // composite the producer uses.
       if (n.type === "producer" || n.type === "scheduled-agent") needed.add("agent-fallback");
-      if (n.type === "merge-gate") needed.add("merge-gate");
+      if (n.type === "merge-gate" || ruleVerdictsOf(n, ir.nodes) || (carriesVerdicts(n, ir.config) && ruleVerdictPolicyOf(n, ir.nodes))) needed.add("merge-gate");
       if (hybrid && hasSkipGuard(n, ir.config)) needed.add("pr-scope");
       if (n.type === "pr-review" && n.attrs.gates !== undefined) needed.add("wait-for-checks");
     }

@@ -1,0 +1,1165 @@
+# GENERATED FROM harness.dot — DO NOT EDIT.
+# Edit harness.dot / roles / foundry.config.yaml and run `gp-foundry build`.
+name: approver
+"on":
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "Consider just this PR (an upstream lane's dispatch); empty: the full sweep"
+        required: false
+        type: string
+  pull_request:
+    types:
+      - opened
+      - synchronize
+      - ready_for_review
+    branches:
+      - main
+concurrency:
+  group: ${{ (github.event.pull_request.number || inputs.pr) && format('approver-pr-{0}', (github.event.pull_request.number || inputs.pr)) || 'approver' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+permissions:
+  contents: read
+jobs:
+  approver_select:
+    name: approver select
+    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request' || (github.event.pull_request.state == 'open' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.base.ref == 'main' && github.event.pull_request.draft == false)
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+      statuses: read
+      actions: read
+    timeout-minutes: 25
+    outputs:
+      prs: ${{ steps.select.outputs.prs }}
+      count: ${{ steps.select.outputs.count }}
+      waiting: ${{ steps.select.outputs.waiting }}
+    steps:
+      - name: List the pull requests in scope
+        id: scope
+        uses: thegpvc/gp-foundry/actions/pr-scope@fixture-ref
+        with:
+          list: "true"
+          token: ${{ github.token }}
+          base-branch: main
+          rereview-label: re-review
+          only: ${{ github.event.pull_request.number || inputs.pr }}
+          bot-login: agent-app[bot]
+      - name: Select pull requests ready for a decision
+        id: select
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SCOPED: ${{ steps.scope.outputs.prs }}
+          SCOPE_LISTED: ${{ steps.scope.outputs.listed }}
+          PREFIX: agent/
+          BOT_LOGIN: agent-app[bot]
+          VERDICT_LINES: |-
+            **Verdict:** APPROVE
+            **Verdict:** REQUEST_CHANGES
+            **Verdict:** ESCALATE
+          REQUIRES_REVIEW: "false"
+          ALSO_HEAD_PATTERN: "<!-- gp-foundry:also-head:[^:\\s]+:"
+          SWEPT_CHECK: gp-foundry/swept (approver)
+          FAILED_CHECK: gp-foundry/sweep-failed (approver)
+          IDLE_CHECK: gp-foundry/sweep-idle (approver)
+          MAX_IDLE: "3"
+          MARK_APP: github-actions
+          LIMIT: "10"
+          MAX_FAILURES: "3"
+          SETTLE_SECONDS: "600"
+          GATE_CHECKS: gp-foundry/approval (gate)
+          WAIT_FOR: 300 review-app review-bot
+          WAIT_SECONDS: "900"
+          WAIT_POLL_SECONDS: "15"
+          ONLY_PR: ${{ github.event.pull_request.number || inputs.pr }}
+          EVENT_PR: ${{ github.event.pull_request.number }}
+          OWN_JOBS: |-
+            approver select
+            approver rules
+            approver carry
+            approver mark
+            approver explain
+          WORKFLOW_FILE: approver.yml
+          JOB_PREFIX: "approver #"
+          WAITING_TITLE_MAX: "120"
+          VERDICT_CHECK: gp-foundry/verdict (approver)
+          BOT_APP: agent-app
+        run: |-
+          # Pick the PR heads that are ready for a decision. Selection is a pure
+          # function of repo state — no agent, no randomness — and every read fails
+          # CLOSED: a head whose state cannot be read is left for the next sweep.
+          #
+          #   candidate   open and in scope by the rollout (decided by the step above)
+          #   reviews in  no review is still being waited on (no pending review request)
+          #   checks in   each check named by wait_for= has reported on the head, or has
+          #               not appeared within its grace; the rest of CI is the gate's
+          #   undecided   no verdict review on this exact head yet, and no earlier
+          #               sweep has marked it delivered (the swept check)
+          #   not spent   fewer than $MAX_FAILURES failed lane runs on this head, and fewer
+          #               than $MAX_IDLE runs that succeeded without leaving a verdict
+          # The candidates were listed and scoped by the step above: the rollout rule
+          # every lane and the gate share, not a copy of it here.
+          if [ "$SCOPE_LISTED" != "true" ]; then
+            echo "::notice::could not list open pull requests this tick — nothing selected; the next sweep tries again"
+            { echo "prs=[]"; echo "count=0"; } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          LIST=$(jq -r '.[] | "\(.number) \(.sha) \(.requested) \(.quiet) \(.base) \(.since // "-")"' <<< "$SCOPED")
+          # Started for one PR (an event on it, or a dispatch): that PR alone, under the
+          # same rules. A scheduled run (no pr) walks every candidate.
+          ONLY_PR="${ONLY_PR//[[:space:]]/}"
+          if [ -n "$ONLY_PR" ]; then
+            case "$ONLY_PR" in *[!0-9]*) echo "::error::the pr input must be a PR number, got '$ONLY_PR'"; exit 1 ;; esac
+            ONLY_PR=$((10#$ONLY_PR))
+            LIST=$(awk -v n="$ONLY_PR" '$1 == n' <<< "$LIST")
+            [ -n "$LIST" ] || echo "#$ONLY_PR: not a candidate (closed, a draft, or out of scope)"
+          fi
+          # A run started for one PR and the scheduled sweep can overlap. A head whose
+          # lane job in ANOTHER run of this workflow has not finished is being decided
+          # there: left alone, so it is not decided twice (twice the agent, twice the
+          # idle or failure count). Unreadable: nothing is left out, as before.
+          INFLIGHT=""
+          # Not in a run an event started: the PR's head has only just moved, so what
+          # another run is deciding is a head the PR no longer has (and the run this
+          # one supersedes may not have finished being cancelled).
+          if [ -z "${EVENT_PR:-}" ] && RUNS=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$WORKFLOW_FILE/runs?status=in_progress&per_page=50" --jq '.workflow_runs[] | select((.id | tostring) != env.GITHUB_RUN_ID) | .id' 2>/dev/null); then
+            for RID in $RUNS; do
+              INFLIGHT+=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RID/jobs?per_page=100" --jq '.jobs[] | select(.status != "completed") | .name' 2>/dev/null || true)$'\n'
+            done
+          fi
+          SELECTED='[]'
+          # explain_on: why each head is not being decided (or that it is), for the
+          # gate's check while the head has no verdict. A head whose state could not be
+          # read, or that is already decided, gets none.
+          WAITING='[]'
+          # None while a re-review is requested (SINCE): the gate holds the check for that
+          # itself. A title is at most $WAITING_TITLE_MAX characters, as the gate writes it.
+          wait_for() {
+            [ -z "${SINCE:-}" ] || return 0
+            WAITING=$(jq -c --argjson n "$NUM" --arg s "$SHA" --arg t "${1:0:$WAITING_TITLE_MAX}" '. + [{number: $n, sha: $s, title: $t}]' <<< "$WAITING")
+          }
+          while read -r NUM SHA REQUESTED QUIET BASE SINCE; do
+            [ -n "$NUM" ] || continue
+            # SINCE: when a re-review was requested on this PR ("-": none). Records from
+            # before it — verdicts, reviews, the sweep's own check-runs — do not count.
+            [ "${SINCE:-}" = "-" ] && SINCE=""
+            export SINCE="${SINCE:-}"
+            if grep -qxF "$JOB_PREFIX$NUM" <<< "$INFLIGHT"; then echo "#$NUM: being decided by another run of this sweep right now"; continue; fi
+            if [ "$REQUESTED" != "0" ]; then wait_for "Waiting: $REQUESTED review request(s) outstanding"; echo "#$NUM: $REQUESTED review request(s) outstanding"; continue; fi
+            # One read of the head's check-runs answers four questions: how many exist,
+            # how many are still running, has the lane already run here, how often has it failed.
+            # filter=all: the default (latest) keeps only the newest run per check name, which
+            # hides all but one sweep-failed record and lets a newer skipped run of a job mask
+            # an older one still in progress.
+            CHECKS=$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/check-runs?per_page=100&filter=all" --paginate --jq '
+              [.check_runs[] | select((.name // "") as $n | (((env.OWN_JOBS // "") | split("\n") | index($n)) or ($n | startswith(env.JOB_PREFIX))) | not)] | [ ([.[] | select(.name as $n | (env.GATE_CHECKS // "") | split("\n") | index($n) | not)] | length),
+                ([.[] | select(.status != "completed" and (.name as $n | (env.GATE_CHECKS // "") | split("\n") | index($n) | not) and (.name as $n | (env.ONLY_PR // "") != "" and ((env.DISPATCHER_JOBS // "") | split("\n") | index($n)) | not))] | length),
+                ([.[] | select(.name == env.SWEPT_CHECK and .app.slug == env.MARK_APP and ((env.SINCE // "") == "" or (.started_at // "") > env.SINCE))] | length),
+                ([.[] | select(.name == env.FAILED_CHECK and .app.slug == env.MARK_APP and ((env.SINCE // "") == "" or (.started_at // "") > env.SINCE))] | length),
+                ([.[] | select(.name == env.IDLE_CHECK and .app.slug == env.MARK_APP and ((env.SINCE // "") == "" or (.started_at // "") > env.SINCE))] | length),
+                ([.[] | select((.name == env.VERDICT_CHECK and ((.app.slug // "") | ascii_downcase) == (env.BOT_APP | ascii_downcase) and .status == "completed" and ((.output.title // "") | test("^Verdict: [A-Za-z][A-Za-z0-9_-]*$")) and ((env.SINCE // "") == "" or (.completed_at // "") > env.SINCE)))] | length) ] | @tsv' \
+              | awk '{t+=$1; r+=$2; s+=$3; f+=$4; i+=$5; q+=$6} END {print t+0, r+0, s+0, f+0, i+0, q+0}') || { echo "#$NUM: could not read check-runs"; continue; }
+            # (QUIET_VERDICTS, not QUIET: that is the seconds since the PR changed.)
+            read -r TOTAL RUNNING SWEPT FAILURES IDLE QUIET_VERDICTS <<< "$CHECKS"
+            # quiet_verdicts: a verdict delivered as a check run by the harness App decides the head too.
+            if [ "$QUIET_VERDICTS" != "0" ]; then echo "#$NUM: already decided at $SHA (a quiet verdict)"; continue; fi
+            # The lane's own record that it ran here and delivered a verdict (the mark
+            # job publishes it only then). Normally redundant with the verdict test below;
+            # it still holds if the verdict review's body is later edited.
+            if [ "$SWEPT" != "0" ]; then echo "#$NUM: already swept at $SHA"; continue; fi
+            # …and a lane that keeps FAILING on a head is not retried forever either.
+            if [ "$FAILURES" -ge "$MAX_FAILURES" ]; then wait_for "Waiting: approver gave up after $FAILURES failed runs — push to retry"; echo "#$NUM: gave up on $SHA after $FAILURES failed runs"; continue; fi
+            # …nor is one that keeps succeeding without ever leaving a verdict.
+            if [ "$IDLE" -ge "$MAX_IDLE" ]; then wait_for "Waiting: approver gave up after $IDLE runs without a verdict — push to retry"; echo "#$NUM: gave up on $SHA after $IDLE runs that posted no verdict"; continue; fi
+            REVIEWS=$(SHA="$SHA" gh api "repos/$GITHUB_REPOSITORY/pulls/$NUM/reviews?per_page=100" --paginate --jq '
+              [ .[] | select((env.BOT_LOGIN == "" or .user.login == env.BOT_LOGIN)) | select((env.SINCE // "") == "" or (.submitted_at // "") > env.SINCE) | (((.body // "") | gsub("<!--[\\s\\S]*?-->"; "") | split("\n") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0)) | (last // "")) as $line | env.VERDICT_LINES | split("\n") | any(.[]; . == $line)) as $verdict
+                | { decided: (.commit_id == env.SHA and $verdict),
+                    reviewed: ((.commit_id == env.SHA or ((.body // "") | test(env.ALSO_HEAD_PATTERN + env.SHA + " -->"))) and ($verdict | not)) } ]
+              | [ (map(select(.decided)) | length), (map(select(.reviewed)) | length) ] | @tsv
+            ' | awk '{d+=$1; r+=$2} END {print d+0, r+0}') || { echo "#$NUM: could not read reviews"; continue; }
+            read -r DECIDED REVIEWED <<< "$REVIEWS"
+            if [ "$DECIDED" != "0" ]; then echo "#$NUM: already decided at $SHA"; continue; fi
+            # requires_review: the lane acts on an upstream review, so a head no review covers is still waiting.
+            if [ "$REQUIRES_REVIEW" = "true" ] && [ "$REVIEWED" = "0" ]; then wait_for "Waiting: the upstream review of this head"; echo "#$NUM: no review by $BOT_LOGIN covers $SHA yet"; continue; fi
+            # wait_for: the head is ready once each named check has reported — its newest
+            # run on the head is completed — or has not appeared within its grace (seconds
+            # since the PR last changed). Whatever else CI is doing is the gate's to wait
+            # for. A run for one PR waits here, up to $WAIT_SECONDS s, so the verdict
+            # follows the check; a scheduled sweep moves on to the next head. It comes
+            # last, after every test that needs no waiting: a head already decided, given
+            # up on, or missing its upstream review is passed over without a wait.
+            WAITED=""
+            while :; do
+              NAMED=$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/check-runs?per_page=100" --paginate --jq '
+                .check_runs[] | select((.name // "") as $n | ((.app.slug // "") | ascii_downcase) as $a | env.WAIT_FOR | split("\n")
+                  | any(.[]; (. / " ") as $w | ($w[2:] | join(" ")) == $n and ($w[1] == "-" or $w[1] == $a)))
+                | [.status, .name] | @tsv') || { echo "#$NUM: could not read check-runs"; continue 2; }
+              PENDING=$(NAMED="$NAMED" awk -v age="$((QUIET + SECONDS))" '
+                BEGIN {
+                  n = split(ENVIRON["NAMED"], rows, "\n")
+                  for (i = 1; i <= n; i++) {
+                    t = index(rows[i], "\t"); if (!t) continue
+                    name = substr(rows[i], t + 1); seen[name] = 1
+                    if (substr(rows[i], 1, t - 1) != "completed") running[name] = 1
+                  }
+                }
+                {
+                  grace = $1; name = substr($0, length($1) + length($2) + 3)
+                  if (name in running) { print name " is still running"; exit }
+                  if (!(name in seen) && age < grace + 0) { print name " has not reported yet"; exit }
+                }' <<< "$WAIT_FOR")
+              [ -n "$PENDING" ] || break
+              if [ -z "${ONLY_PR:-}" ] || [ "$SECONDS" -ge "$WAIT_SECONDS" ]; then
+                wait_for "Waiting: $PENDING"; echo "#$NUM: $PENDING"
+                continue 2
+              fi
+              WAITED=1
+              sleep "$WAIT_POLL_SECONDS"
+            done
+            # After a wait the PR may not be what was listed: the head it was listed with
+            # must still be its head, and it must still be open and not a draft.
+            if [ -n "$WAITED" ]; then
+              NOW=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUM" --jq '"\(.state) \(.draft) \(.head.sha)"') || { echo "#$NUM: could not re-read the pull request after waiting"; continue; }
+              if [ "$NOW" != "open false $SHA" ]; then echo "#$NUM: changed while waiting (now: $NOW) — not selected; its new head is its own run's"; continue; fi
+            fi
+            wait_for "approver is deciding"; 
+            echo "#$NUM: selected at $SHA"
+            SELECTED=$(jq -c --argjson n "$NUM" --arg s "$SHA" --arg b "$BASE" --arg since "$SINCE" '. + [{number: $n, sha: $s, base: $b} + (if $since == "" then {} else {since: $since} end)]' <<< "$SELECTED")
+            if [ "$(jq 'length' <<< "$SELECTED")" -ge "$LIMIT" ]; then
+              echo "limit of $LIMIT reached — the rest wait for the next sweep"
+              break
+            fi
+          done <<< "$LIST"
+          { echo "prs=$SELECTED"; echo "count=$(jq 'length' <<< "$SELECTED")"; } >> "$GITHUB_OUTPUT"
+          echo "waiting=$WAITING" >> "$GITHUB_OUTPUT"
+  approver_rules:
+    name: approver rules
+    runs-on: ubuntu-latest
+    if: needs.approver_select.outputs.count != '0'
+    permissions:
+      contents: read
+      pull-requests: read
+    timeout-minutes: 10
+    needs:
+      - approver_select
+    outputs:
+      prs: ${{ steps.post.outputs.prs }}
+      count: ${{ steps.post.outputs.count }}
+    steps:
+      - name: Mint app token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ secrets.AGENT_APP_ID }}
+          private-key: ${{ secrets.AGENT_APP_PRIVATE_KEY }}
+          permission-pull-requests: write
+      - name: Checkout the merge policy (base branch)
+        uses: actions/checkout@v5
+        with:
+          ref: main
+          sparse-checkout: .github/agents/policy
+          fetch-depth: 1
+          token: ${{ github.token }}
+          persist-credentials: false
+      - name: Which heads does the merge policy already decide?
+        id: rules
+        uses: thegpvc/gp-foundry/actions/merge-gate@fixture-ref
+        with:
+          mode: rule-verdicts
+          rules: protected-path,too-large
+          prs: ${{ needs.approver_select.outputs.prs }}
+          token: ${{ github.token }}
+          policy-path: .github/agents/policy/merge.yaml
+      - name: Post the rule-decided verdicts
+        id: post
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          DECIDED: ${{ steps.rules.outputs.rule-decided }}
+          REMAINING: ${{ steps.rules.outputs.rule-remaining }}
+          NODE: approver
+          BOT_LOGIN: agent-app[bot]
+          POST_MARKER: "PR #<n> head <sha>"
+          POSTED_PREFIX: "<!-- gp-foundry:posted:"
+          RULE_PREFIX: "<!-- gp-foundry:rule-verdict:"
+          VERDICT_LINE: "**Verdict:** ESCALATE"
+        run: |-
+          set -euo pipefail
+          # rule_verdicts: each head in DECIDED is one the merge policy hands to a person
+          # (the step above read the base branch's policy). Post the lane's escalation
+          # there, with the rule as the reason; the agent runs only on the rest. The
+          # text is built from the policy's own words and counts, never from the PR's.
+          DECIDED="${DECIDED:-[]}"
+          OUT="${REMAINING:-[]}"
+          ERR=$(mktemp)
+          PAYLOAD=$(mktemp)
+          while IFS=$'\t' read -r NUM SHA RULE SINCE; do
+            [ -n "$NUM" ] || continue
+            [ "$SINCE" = "-" ] && SINCE=""
+            REASON=$(jq -r --argjson n "$NUM" '[.[] | select(.number == $n) | .reason][0] // ""' <<< "$DECIDED")
+            POSTED="$POSTED_PREFIX$NODE:$SHA -->"
+            export SHA SINCE POSTED
+            # Once per head, like the lane's own post step: its posted marker on this head
+            # (since any re-review request) means the verdict is already there. Unreadable:
+            # nothing is posted and the agent is not run; the next sweep selects the head again.
+            if ! EXISTING=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUM/reviews?per_page=100" --paginate --jq '
+                [.[] | select(.user.login == env.BOT_LOGIN and .commit_id == env.SHA)
+                 | select(env.SINCE == "" or (.submitted_at // "") > env.SINCE)
+                 | select((.body // "") | contains(env.POSTED))] | length' | awk '{s+=$1} END {print s+0}'); then
+              echo "::warning::#$NUM: could not read its reviews — no rule verdict posted; the next sweep tries again"
+              continue
+            fi
+            if [ "$EXISTING" != "0" ]; then echo "#$NUM: $NODE has already posted on $SHA — not posting again"; continue; fi
+            HEADING="${POST_MARKER//<n>/$NUM}"
+            HEADING="${HEADING//<sha>/$SHA}"
+            printf '%s\n\n### Decided by the merge policy\n\nThis pull request is handed to a person: %s.\n\nNo agent reviewed this head. The rule decides by itself, and the merge gate applies the same rule to every head.\n\n%s\n\n%s\n%s%s:%s -->' \
+              "$HEADING" "$REASON" "$VERDICT_LINE" "$POSTED" "$RULE_PREFIX" "$NODE" "$RULE" \
+              | jq -Rs --arg sha "$SHA" '{commit_id: $sha, event: "COMMENT", body: .}' > "$PAYLOAD"
+            if gh api --method POST "repos/$GITHUB_REPOSITORY/pulls/$NUM/reviews" --input "$PAYLOAD" > /dev/null 2> "$ERR"; then
+              echo "#$NUM: posted $VERDICT_LINE on $SHA ($RULE) — the agent is not run on this head"
+            else
+              # Not posted: the head goes to the agent after all, as it would have without the rule.
+              echo "::warning::#$NUM: could not post the rule verdict ($(head -c 200 "$ERR" | tr '\n\r' '  ')) — left to the lane's agent"
+              OUT=$(jq -c --argjson n "$NUM" --argjson all "$DECIDED" '. + [$all[] | select(.number == $n) | del(.rule, .reason)]' <<< "$OUT")
+            fi
+          done < <(jq -r '.[] | [.number, .sha, .rule, (.since // "-")] | @tsv' <<< "$DECIDED")
+          { echo "prs=$OUT"; echo "count=$(jq 'length' <<< "$OUT")"; } >> "$GITHUB_OUTPUT"
+  approver_carry:
+    name: approver carry
+    runs-on: ubuntu-latest
+    if: needs.approver_rules.outputs.count != '0'
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+      actions: write
+    timeout-minutes: 10
+    needs:
+      - approver_rules
+    outputs:
+      prs: ${{ steps.carry.outputs.prs }}
+      count: ${{ steps.carry.outputs.count }}
+    steps:
+      - name: Mint app token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ secrets.AGENT_APP_ID }}
+          private-key: ${{ secrets.AGENT_APP_PRIVATE_KEY }}
+          permission-pull-requests: write
+          permission-checks: write
+      - name: Checkout the merge policy (base branch)
+        uses: actions/checkout@v5
+        with:
+          ref: main
+          sparse-checkout: .github/agents/policy
+          fetch-depth: 1
+          token: ${{ github.token }}
+          persist-credentials: false
+      - name: When was each pull request last rejected, by the gate's own rule?
+        id: rejections
+        uses: thegpvc/gp-foundry/actions/merge-gate@fixture-ref
+        with:
+          mode: latest-rejections
+          prs: ${{ needs.approver_rules.outputs.prs }}
+          token: ${{ github.token }}
+          policy-path: .github/agents/policy/merge.yaml
+      - name: Carry verdicts across an unchanged diff
+        id: carry
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          POST_TOKEN: ${{ steps.app-token.outputs.token }}
+          PRS: ${{ needs.approver_rules.outputs.prs }}
+          REJECTIONS: ${{ steps.rejections.outputs.rejections }}
+          NODE: approver
+          BOT_LOGIN: agent-app[bot]
+          VERDICT_LINES: |-
+            **Verdict:** APPROVE
+            **Verdict:** REQUEST_CHANGES
+            **Verdict:** ESCALATE
+          POST_MARKER: "PR #<n> head <sha>"
+          POSTED_PREFIX: "<!-- gp-foundry:posted:"
+          DIFF_PREFIX: "<!-- gp-foundry:verdict-diff:"
+          DIFF_EXT_SEP: ":diff:"
+          CARRIED_PREFIX: "<!-- gp-foundry:carried:"
+          RULE_PREFIX: "<!-- gp-foundry:rule-verdict:"
+          APPROVE_LINE: "**Verdict:** APPROVE"
+          REJECT_WORD: REQUEST_CHANGES
+          REREVIEW_LABEL: re-review
+          MAX_FILES: "300"
+          QUIET_LINES: "**Verdict:** APPROVE"
+          VERDICT_CHECK: gp-foundry/verdict (approver)
+          BOT_APP: agent-app
+          MAX_EARLIER: "30"
+          EARLIER_HEADS_QUERY: "query($o: String!, $r: String!, $n: Int!) { repository(owner: $o, name: $r) { pullRequest(number: $n) { timelineItems(itemTypes: [HEAD_REF_FORCE_PUSHED_EVENT], last: 10) { nodes { ... on HeadRefForcePushedEvent { beforeCommit { oid } } } } commits(last: 20) { nodes { commit { oid } } } } } }"
+          QUIET_GATES: gate.yml pr
+          DISPATCH_TOKEN: ${{ github.token }}
+          BASE_BRANCH: main
+        run: |-
+          set -euo pipefail
+          # Timestamps are compared and sorted as plain bytes.
+          export LC_ALL=C
+          # carry_verdicts: a head whose diff is the one this lane's latest verdict was
+          # given on gets that verdict restated, and no agent run. Everything else, and
+          # every doubt, goes to the agent — with the hash its verdict will record.
+          PRS="${PRS:-[]}"
+          OUT='[]'
+          ERR=$(mktemp)
+          PAYLOAD=$(mktemp)
+          # dispatch=: wake each target workflow now, rather than at its next scheduled
+          # run. One "<workflow file> <pr|->" per line; pr passes this PR as the `pr`
+          # input. Best effort: the target's own schedule still runs it.
+          dispatch_to() {
+            local WF WITH
+            while read -r WF WITH; do
+              [ -n "$WF" ] || continue
+              local ARGS=(-f ref="$BASE_BRANCH")
+              if [ "$WITH" = "pr" ]; then ARGS+=(-f "inputs[pr]=$PR"); fi
+              if GH_TOKEN="$DISPATCH_TOKEN" gh api --method POST "repos/$GITHUB_REPOSITORY/actions/workflows/$WF/dispatches" "${ARGS[@]}" > /dev/null 2> "$ERR"; then
+                if [ "$WITH" = "pr" ]; then echo "started $WF for #$PR"; else echo "started $WF"; fi
+              else
+                echo "::warning::could not start $WF ($(head -c 200 "$ERR" | tr '\n\r' '  ')) — its own schedule will run it"
+              fi
+            done <<< "$1"
+          }
+          keep() { # <hash or ""> — this head is the agent's
+            OUT=$(jq -c --argjson n "$NUM" --arg h "$1" --argjson all "$PRS" '. + [$all[] | select(.number == $n) | . + (if $h == "" then {} else {diff_hash: $h} end)]' <<< "$OUT")
+          }
+          while read -r NUM SHA SINCE; do
+            [ -n "$NUM" ] || continue
+            [ "$SINCE" = "-" ] && SINCE=""
+            export SHA
+            # The PR as it is now: a head that moved since it was selected is not this one.
+            PR_JSON=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUM" 2> /dev/null) || { echo "#$NUM: could not read the pull request — left to the agent"; keep ""; continue; }
+            STATE=$(jq -r '.state // ""' <<< "$PR_JSON"); HEAD=$(jq -r '.head.sha // ""' <<< "$PR_JSON")
+            BASE_SHA=$(jq -r '.base.sha // ""' <<< "$PR_JSON"); BASE_REF=$(jq -r '.base.ref // ""' <<< "$PR_JSON")
+            FILES=$(jq -r '.changed_files // 0' <<< "$PR_JSON")
+            if [ "$STATE" != "open" ] || [ "$HEAD" != "$SHA" ] || [ -z "$BASE_SHA" ] || [ -z "$BASE_REF" ]; then
+              echo "#$NUM: the head moved (or the PR closed) since it was selected — left to the agent"; keep ""; continue
+            fi
+            if [ "$FILES" -ge "$MAX_FILES" ]; then echo "#$NUM: $FILES changed files — too many for a whole diff, so no hash; left to the agent"; keep ""; continue; fi
+            # The PR's own diff: the head against its merge base with the base branch.
+            if ! DIFF=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BASE_SHA...$SHA" -H "Accept: application/vnd.github.diff" 2> /dev/null) || [ -z "$DIFF" ]; then
+              echo "#$NUM: could not read the diff (unreadable, empty or too large) — left to the agent"; keep ""; continue
+            fi
+            # Per file: with hunks, blob ids, hunk positions and headings are dropped (the
+            # lines are the content). Without hunks (binary, no-diff) the new blob id stays:
+            # it is all that says what the file now holds. The base branch's name is counted.
+            HASH=$({ printf '%s\n' "$BASE_REF"; printf '%s\n' "$DIFF" | awk 'function flush(   i, l) {
+            for (i = 1; i <= n; i++) {
+              l = buf[i]
+              if (hunks) { if (l ~ /^index [0-9a-f]+\.\.[0-9a-f]+/) continue; if (l ~ /^@@ -[0-9,]+ \+[0-9,]+ @@/) l = "@@" }
+              else if (l ~ /^index [0-9a-f]+\.\.[0-9a-f]+/) sub(/^index [0-9a-f]+\.\./, "index ..", l)
+              print l
+            }
+            n = 0; hunks = 0
+          }
+          /^diff --git / { flush() }
+          { buf[++n] = $0; if ($0 ~ /^@@ /) hunks = 1 }
+          END { flush() }'; } | sha256sum | cut -d' ' -f1)
+            if [ -n "$SINCE" ]; then echo "#$NUM: a re-review was requested — a fresh verdict is the answer; left to the agent"; keep "$HASH"; continue; fi
+            # This lane's verdict reviews, by the harness's own login. The hash is the LAST
+            # verdict-diff marker in the body: the post step appends it after the agent's text.
+            # A review is this lane's verdict only when its body ENDS as this lane's writers
+            # end it: the posted trailer for this node and for the review's own commit, then
+            # at most one harness marker (the diff hash, or a rule verdict's). A trailer
+            # quoted inside any lane's agent text is followed by that lane's real trailer,
+            # so what follows the last occurrence is never text an agent wrote.
+            if ! REVIEWS=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUM/reviews?per_page=100" --paginate) || ! MINE=$(jq -r -s '
+                (add // [])[] | select(.user.login == env.BOT_LOGIN) | ((.body // "") | sub("\\s+$"; "")) as $b
+                | (.commit_id // "") as $c | ($b | split(env.POSTED_PREFIX + env.NODE + ":" + $c + " -->")) as $parts
+                | select(($parts | length) > 1) | ($parts | last) as $tail
+                | ("\n" + env.DIFF_PREFIX + env.NODE + ":") as $d
+                | select($tail == "" or ($tail | startswith($d)) or ($tail | startswith("\n" + env.RULE_PREFIX + env.NODE + ":")))
+                | select(($tail | split("-->") | length) <= 2)
+                | ($b | gsub("<!--[\\s\\S]*?-->"; "") | split("\n") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0)) | (last // "")) as $line
+                | select(env.VERDICT_LINES | split("\n") | any(.[]; . == $line))
+                | [(.submitted_at // ""), (.commit_id // ""), $line, (if ($tail | startswith($d)) then ($tail | ltrimstr($d) | rtrimstr(" -->")) else "" end)] | @tsv' <<< "$REVIEWS"); then
+              echo "#$NUM: could not read its reviews — left to the agent"; keep "$HASH"; continue
+            fi
+            # …and its quiet verdicts: check runs from the harness App on the PR's earlier
+            # heads (those a force push replaced, and the commits under this one).
+            if ! EARLIER=$(gh api graphql -f query="$EARLIER_HEADS_QUERY" -f o="${GITHUB_REPOSITORY%%/*}" -f r="${GITHUB_REPOSITORY#*/}" -F n="$NUM" --jq '
+                .data.repository.pullRequest | [(.timelineItems.nodes[] | .beforeCommit.oid?), (.commits.nodes[] | .commit.oid)] | map(select(. != null and . != env.SHA)) | unique | .[]' 2> /dev/null); then
+              echo "#$NUM: could not read the PR's earlier heads — left to the agent"; keep "$HASH"; continue
+            fi
+            DOUBT=""
+            for C in $(head -n "$MAX_EARLIER" <<< "$EARLIER"); do
+              case "$C" in *[!0-9a-f]*|"") continue ;; esac
+              if ! Q=$(C="$C" SINCE="" gh api "repos/$GITHUB_REPOSITORY/commits/$C/check-runs?check_name=$(jq -rn --arg n "$VERDICT_CHECK" '$n | @uri')&filter=all&per_page=100" --paginate --jq '
+                  .check_runs[] | select((.name == env.VERDICT_CHECK and ((.app.slug // "") | ascii_downcase) == (env.BOT_APP | ascii_downcase) and .status == "completed" and ((.output.title // "") | test("^Verdict: [A-Za-z][A-Za-z0-9_-]*$")) and ((env.SINCE // "") == "" or (.completed_at // "") > env.SINCE)))
+                  | [(.completed_at // ""), env.C, ("**Verdict:** " + (.output.title | ltrimstr("Verdict: "))), ((.external_id // "") | split(env.DIFF_EXT_SEP) | if length > 1 then last else "" end)] | @tsv' 2> /dev/null); then
+                DOUBT=1; break
+              fi
+              if [ -n "$Q" ]; then MINE+=$'\n'"$Q"; fi
+            done
+            if [ -n "$DOUBT" ]; then echo "#$NUM: could not read the checks of an earlier head — left to the agent"; keep "$HASH"; continue; fi
+            # Already decided here (an overlapping run): nothing to carry, and no agent either.
+            if awk -F'\t' -v s="$SHA" '$2 == s { f = 1 } END { exit !f }' <<< "$MINE"; then echo "#$NUM: $NODE has already posted on $SHA"; continue; fi
+            # The most recent verdict, whatever it says — and only that one.
+            LATEST=$(grep . <<< "$MINE" | sort -t$'\t' -k1,1 | tail -n 1 || true)
+            if [ -z "$LATEST" ]; then echo "#$NUM: no earlier verdict by $NODE — left to the agent"; keep "$HASH"; continue; fi
+            IFS=$'\t' read -r _AT OLD LINE OLD_HASH <<< "$LATEST"
+            if ! [[ "$OLD" =~ ^[0-9a-f]{7,64}$ ]] || ! [[ "${OLD_HASH:-}" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "#$NUM: the latest verdict by $NODE recorded no diff hash — left to the agent"; keep "$HASH"; continue
+            fi
+            if [ "$OLD_HASH" != "$HASH" ]; then echo "#$NUM: the diff has changed since the verdict on $OLD — left to the agent"; keep "$HASH"; continue; fi
+            # The verdict line is taken from the configured lines, not from what was read.
+            if ! grep -qxF -- "$LINE" <<< "$VERDICT_LINES"; then keep "$HASH"; continue; fi
+            if [ "$LINE" = "$APPROVE_LINE" ]; then
+              # An approval is carried only while it is still the last word. The gate takes
+              # the LATEST verdict, and counts a rejection from anyone. Restated now, the
+              # approval would be newer than a rejection that overrode it.
+              # Asked of the gate's own code, with the gate's own policy (the step above):
+              # when the newest rejection it counts on this PR was made. Anything it could
+              # not establish — no policy, a bad pattern, an unreadable PR — carries nothing.
+              LAST_REJECTION=$(jq -r --arg n "$NUM" 'if type == "object" then (.[$n] // "unreadable") else "unreadable" end' <<< "${REJECTIONS:-null}" 2> /dev/null) || LAST_REJECTION="unreadable"
+              if [ "$LAST_REJECTION" = "unreadable" ]; then
+                echo "#$NUM: could not establish what followed the approval on $OLD under the merge policy — left to the agent"; keep "$HASH"; continue
+              fi
+              if [ -n "$LAST_REJECTION" ] && ! [[ "$LAST_REJECTION" < "$_AT" ]]; then
+                echo "#$NUM: changes were requested after the approval on $OLD — it is not carried; left to the agent"; keep "$HASH"; continue
+              fi
+            fi
+            # A re-review requested since this head was selected asks for a fresh verdict:
+            # read the label now, immediately before restating an old one.
+            if ! LABELS=$(gh api "repos/$GITHUB_REPOSITORY/issues/$NUM/labels?per_page=100" --paginate --jq '.[].name'); then
+              echo "#$NUM: could not read the PR's labels — left to the agent"; keep "$HASH"; continue
+            fi
+            if grep -qxF -- "$REREVIEW_LABEL" <<< "$LABELS"; then echo "#$NUM: a re-review was requested — a fresh verdict is the answer; left to the agent"; keep "$HASH"; continue; fi
+            TEXT="Carried from commit $OLD because the diff is unchanged: this pull request changes exactly what it changed at that commit, so the verdict $NODE gave there stands for this head. No agent reviewed this head."
+            STAMP="$DIFF_PREFIX$NODE:$HASH -->"
+            if grep -qxF -- "$LINE" <<< "$QUIET_LINES"; then
+              # A quiet verdict stays quiet: the same check run the post step would write.
+              jq -n --arg name "$VERDICT_CHECK" --arg sha "$SHA" --arg ext "gp-foundry:verdict:$NODE:$SHA$DIFF_EXT_SEP$HASH" \
+                --arg title "Verdict: ${LINE#"**Verdict:** "}" --arg summary "$TEXT" \
+                '{name: $name, head_sha: $sha, status: "completed", conclusion: "success", external_id: $ext, output: {title: $title, summary: $summary}}' > "$PAYLOAD"
+              if GH_TOKEN="$POST_TOKEN" gh api --method POST "repos/$GITHUB_REPOSITORY/check-runs" --input "$PAYLOAD" > /dev/null 2> "$ERR"; then
+                echo "#$NUM: carried $LINE from $OLD to $SHA as the check '$VERDICT_CHECK' — the agent is not run on this head"
+                PR=$NUM; dispatch_to "${QUIET_GATES:-}"; dispatch_to "${DISPATCH_TARGETS:-}"
+              else
+                echo "::warning::#$NUM: could not carry the verdict as a check ($(head -c 200 "$ERR" | tr '\n\r' '  ')) — left to the agent"
+                keep "$HASH"
+              fi
+              continue
+            fi
+            HEADING="${POST_MARKER//<n>/$NUM}"
+            HEADING="${HEADING//<sha>/$SHA}"
+            # The body ends as every verdict of this lane does: the posted trailer, then the diff marker.
+            printf '%s\n\n### Verdict carried\n\n%s\n\n%s\n\n%s%s:%s -->\n%s%s:%s -->\n%s' \
+              "$HEADING" "$TEXT" "$LINE" "$CARRIED_PREFIX" "$NODE" "$OLD" "$POSTED_PREFIX" "$NODE" "$SHA" "$STAMP" \
+              | jq -Rs --arg sha "$SHA" '{commit_id: $sha, event: "COMMENT", body: .}' > "$PAYLOAD"
+            if GH_TOKEN="$POST_TOKEN" gh api --method POST "repos/$GITHUB_REPOSITORY/pulls/$NUM/reviews" --input "$PAYLOAD" > /dev/null 2> "$ERR"; then
+              echo "#$NUM: carried $LINE from $OLD to $SHA — the agent is not run on this head"
+            else
+              echo "::warning::#$NUM: could not post the carried verdict ($(head -c 200 "$ERR" | tr '\n\r' '  ')) — left to the agent"
+              keep "$HASH"
+            fi
+          done < <(jq -r '.[] | "\(.number) \(.sha) \(.since // "-")"' <<< "$PRS")
+          { echo "prs=$OUT"; echo "count=$(jq 'length' <<< "$OUT")"; } >> "$GITHUB_OUTPUT"
+  approver:
+    name: "approver #${{ matrix.pr.number }}"
+    runs-on: ubuntu-latest
+    if: needs.approver_carry.outputs.count != '0'
+    permissions:
+      contents: read
+      pull-requests: write
+      checks: read
+      actions: write
+    timeout-minutes: 25
+    needs:
+      - approver_carry
+    strategy:
+      fail-fast: false
+      matrix:
+        pr: ${{ fromJSON(needs.approver_carry.outputs.prs) }}
+    steps:
+      - name: Mint app token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ secrets.AGENT_APP_ID }}
+          private-key: ${{ secrets.AGENT_APP_PRIVATE_KEY }}
+          permission-contents: read
+          permission-pull-requests: write
+          permission-checks: write
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          ref: ${{ matrix.pr.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Checkout harness files (base ref)
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ matrix.pr.base }}
+          path: .gp-foundry/harness
+          fetch-depth: 1
+          sparse-checkout: |-
+            /*
+            !/*/
+            /.claude/*
+            !/.claude/*/
+            /.github/*
+            !/.github/*/
+            /.github/agent-setup/
+            /.github/agents/
+            /.claude/skills/
+            **/REVIEW.md
+          sparse-checkout-cone-mode: false
+          token: ${{ steps.app-token.outputs.token }}
+          persist-credentials: false
+      - name: Keep the harness copy out of the working tree
+        shell: bash
+        run: |-
+          mkdir -p .git/info
+          echo "/.gp-foundry/" >> .git/info/exclude
+      - name: Use this PR's harness files if the base ref has no harness yet
+        shell: bash
+        env:
+          HARNESS: .gp-foundry/harness
+          SPEC: .github/harness.dot
+          DIRS: |-
+            .github/agent-setup
+            .github/agents
+        run: |-
+          if [ -f "$HARNESS/$SPEC" ]; then exit 0; fi
+          echo "::notice::the base ref has no harness yet ($SPEC) — using this pull request's own harness files. This only happens while the harness itself is being installed."
+          while IFS= read -r D; do
+            [ -n "$D" ] && [ -d "$D" ] || continue
+            mkdir -p "$HARNESS/$(dirname "$D")"
+            rm -rf "${HARNESS:?}/$D"
+            cp -R "$D" "$HARNESS/$D"
+          done <<< "$DIRS"
+      - name: Setup agent toolchain
+        uses: ./.gp-foundry/harness/.github/agent-setup
+      - name: Fetch context
+        id: ctx
+        uses: thegpvc/gp-foundry/actions/agent-context@fixture-ref
+        with:
+          type: pr-review
+          number: ${{ matrix.pr.number }}
+          token: ${{ steps.app-token.outputs.token }}
+          checks-token: ${{ github.token }}
+          verdict-checks: gp-foundry/verdict (approver)
+          verdict-app: agent-app
+          trusted-authors: agent-app[bot]
+          trusted-framing: baseline
+          review-md-dir: .gp-foundry/harness
+      - name: Run agent
+        id: agent
+        timeout-minutes: 15
+        uses: thegpvc/gp-foundry/actions/run-agent@fixture-ref
+        with:
+          role-file: .gp-foundry/harness/.github/agents/roles/approver.md
+          model: claude-opus-4-8
+          comms-file: .gp-foundry/harness/.github/agents/communication.md
+          scope-path: .gp-foundry/harness/.github/agents/scope.yaml
+          claude-code-oauth-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          output-contract: |-
+            Do not post anything to GitHub yourself, and do not run `gh`: a workflow step posts your review for you.
+            End your final message with exactly one fenced code block tagged `json` holding one object:
+
+            ```json
+            {"body": "<the whole review, in markdown>", "comments": [{"path": "src/file.ts", "line": 42, "side": "RIGHT", "body": "<one finding>"}], "event": "COMMENT"}
+            ```
+
+            - `body`: the review. Do not add a heading with the PR number or commit; the step adds it.
+            - `comments`: optional inline findings, each on a line of the diff (`side` RIGHT is the new file, LEFT the old). Use `[]` for none.
+            - `event`: always `"COMMENT"`. Do not include a `commit_id`; the step sets it to the head you reviewed.
+            - The LAST line of `body` must be exactly one of: `**Verdict:** APPROVE`, `**Verdict:** REQUEST_CHANGES`, `**Verdict:** ESCALATE`. Anything else, and nothing is posted.
+            The fence is required: a bare object at the very end is accepted as a fallback, but always use the fence.
+            If the block is missing or is not valid JSON, nothing is posted.
+          context-file: ${{ steps.ctx.outputs.context-file }}
+          review-md-file: ${{ steps.ctx.outputs.review-md-file }}
+      - name: Post the review
+        if: ${{ success() }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          NODE: approver
+          POSTED_PREFIX: "<!-- gp-foundry:posted:"
+          PR: ${{ matrix.pr.number }}
+          HEAD_SHA: ${{ matrix.pr.sha }}
+          STDOUT_FILE: ${{ steps.agent.outputs.stdout-file }}
+          BOT_LOGIN: agent-app[bot]
+          POST_MARKER: "PR #<n> head <sha>"
+          REQUIRE_VERDICT: "true"
+          VERDICT_LINES: |-
+            **Verdict:** APPROVE
+            **Verdict:** REQUEST_CHANGES
+            **Verdict:** ESCALATE
+          REREVIEW_LABEL: re-review
+          QUIET_LINES: "**Verdict:** APPROVE"
+          VERDICT_CHECK: gp-foundry/verdict (approver)
+          BOT_APP: agent-app
+          MINTED_APP: ${{ steps.app-token.outputs.app-slug }}
+          DIFF_HASH: ${{ matrix.pr.diff_hash }}
+          DIFF_PREFIX: "<!-- gp-foundry:verdict-diff:"
+          DIFF_EXT_SEP: ":diff:"
+          QUIET_GATES: gate.yml pr
+          DISPATCH_TOKEN: ${{ github.token }}
+          BASE_BRANCH: main
+        run: |
+          set -euo pipefail
+          # post="review": the agent printed its review; this step posts it with the lane's
+          # token. The agent's output is DATA — nothing here evaluates it, and it reaches gh
+          # only as a JSON file built by jq.
+          preview() { head -c 200 "$STDOUT_FILE" | tr '\n\r' '  '; }
+          # One line in the job summary saying what became of the review, under the agent's
+          # output: a link to it when posted, and a plain statement when not — so nobody
+          # has to read the log to learn whether the text above ever reached the PR.
+          note() { if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then printf '\n%s\n' "$1" >> "$GITHUB_STEP_SUMMARY"; fi; }
+          if [ -z "${STDOUT_FILE:-}" ] || [ ! -s "$STDOUT_FILE" ]; then
+            echo "::warning::the agent printed nothing — no review posted"
+            note "_No review was posted: the agent printed nothing._"
+            exit 0
+          fi
+
+          # The LAST fenced json block in the output. A json string cannot hold a raw
+          # newline, so a fence inside the review's own markdown never closes this block.
+          BLOCK=$(awk '
+            /^[ \t]*```[ \t]*json[ \t]*$/ { inb = 1; buf = ""; next }
+            inb && /^[ \t]*```[ \t]*$/ { inb = 0; last = buf; found = 1; next }
+            inb { buf = buf $0 "\n" }
+            END { if (found) printf "%s", last }' "$STDOUT_FILE")
+
+          # No fence: fall back to a BARE object at the end of the output, which models
+          # print often enough. It ends on the last line ending in "}" (anything after it
+          # is ignored) and starts on a line beginning with "{"; the start is the latest
+          # such line from which the slice parses as exactly one object with a string
+          # body. A line inside a pretty-printed object (a comment's "{") leaves the rest
+          # of the object behind it, so it never parses alone and the scan moves up. A
+          # fenced block, when there is one, always wins.
+          if [ -z "$BLOCK" ]; then
+            END_LINE=$(awk '/}[ \t\r]*$/ { e = NR } END { print e + 0 }' "$STDOUT_FILE")
+            if [ "$END_LINE" -gt 0 ]; then
+              for START in $(awk -v e="$END_LINE" 'NR <= e && /^[ \t]*[{]/ { print NR }' "$STDOUT_FILE" | tail -n 200 | sort -rn); do
+                SLICE=$(sed -n "${START},${END_LINE}p" "$STDOUT_FILE")
+                if jq -se 'length == 1 and (.[0] | type == "object" and (.body | type) == "string")' <<< "$SLICE" > /dev/null 2>&1; then
+                  BLOCK=$SLICE
+                  echo "::notice::no fenced json block in the agent's output — using the bare JSON object at its end"
+                  break
+                fi
+              done
+            fi
+          fi
+          if [ -z "$BLOCK" ]; then
+            echo "::warning::no review in the agent's output: neither a fenced json block nor a bare JSON object with a string body at its end — nothing posted. It began: $(preview)"
+            note "_No review was posted: the agent's output held no review block._"
+            exit 0
+          fi
+
+          ERR=$(mktemp)
+          if ! REVIEW=$(jq -c '
+            def fail(m): error(m);
+            if type != "object" then fail("the block is not a JSON object") else . end
+            | if ((.body | type) != "string") or ((.body | length) == 0) then fail("body must be a non-empty string") else . end
+            | if (.event // "COMMENT") != "COMMENT" then fail("event must be COMMENT") else . end
+            | (.comments // []) as $c
+            | if ($c | type) != "array" then fail("comments must be an array") else . end
+            | if any($c[]; (type != "object") or ((.path | type) != "string") or ((.line | type) != "number")
+                  or (.line != (.line | floor)) or (.line < 1) or ((.body | type) != "string"))
+              then fail("each comment needs a string path, a positive integer line and a string body") else . end
+            | {body, event: "COMMENT", comments: [$c[] | {path, line, side: (if .side == "LEFT" then "LEFT" else "RIGHT" end), body}]}
+          ' <<< "$BLOCK" 2> "$ERR"); then
+            echo "::warning::the review block is not a valid review — nothing posted: $(head -c 300 "$ERR" | tr '\n\r' '  ')"
+            note "_No review was posted: the review block was not valid._"
+            exit 0
+          fi
+
+          # A verdict lane's review IS its verdict: the last visible line must be one of
+          # the exact verdict lines, or the sweep and the gate would read it differently.
+          if [ "$REQUIRE_VERDICT" = "true" ] && ! jq -e '(((.body // "") | gsub("<!--[\\s\\S]*?-->"; "") | split("\n") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0)) | (last // "")) as $line | env.VERDICT_LINES | split("\n") | any(.[]; . == $line))' <<< "$REVIEW" > /dev/null; then
+            echo "::warning::the review's last line is not one of the verdict lines ($(tr '\n' '|' <<< "$VERDICT_LINES")) — nothing posted"
+            note "_No review was posted: its last line is not one of the verdict lines._"
+            exit 0
+          fi
+
+          # Idempotency: has THIS lane already posted on this head? Each review this step
+          # posts ends with a hidden marker naming the lane and the head, and that marker
+          # is what a re-run looks for. Several lanes post as one bot, often under one
+          # heading, so neither the heading nor the shape of the review says whose it is:
+          # a reviewer's review must not silence an approver, and a reviewer that posts
+          # its own verdict must still recognize its own review on a re-run.
+          #
+          # A review with no posted marker at all predates the marker. For those the old
+          # test stands in: the heading on line 1 — and, on a verdict lane, only a review
+          # that is itself a verdict, so a plain review under the same heading cannot
+          # stop the verdict being posted.
+          #
+          # A re-review request (the re-review label) asks for a FRESH review of the same
+          # head: a review posted before the label was last added no longer counts.
+          MARKER="${POST_MARKER//<n>/$PR}"
+          MARKER="${MARKER//<sha>/$HEAD_SHA}"
+          POSTED="$POSTED_PREFIX$NODE:$HEAD_SHA -->"
+          SINCE=""
+          if [ -n "${REREVIEW_LABEL:-}" ]; then
+            # Only a PR that carries the label has a request to answer.
+            if ! LABELS=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/labels?per_page=100" --paginate --jq '.[].name'); then
+              echo "::warning::could not read the PR's labels — any re-review request is left for the next run"
+            elif grep -qxF -- "$REREVIEW_LABEL" <<< "$LABELS"; then
+              # The request time: the label's latest event in the API's (chronological)
+              # order, if that is a "labeled" one. See src/shared/rereview.ts.
+              if LAST_EVENT=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/events?per_page=100" --paginate --jq '.[] | select((.event == "labeled" or .event == "unlabeled") and .label.name == env.REREVIEW_LABEL) | "\(.created_at) \(.event)"' | tail -n 1); then
+                case "$LAST_EVENT" in
+                  *" labeled") SINCE="${LAST_EVENT%% *}" ;;
+                  # On, but undateable: the request stands; nothing earlier answers it.
+                  *) SINCE="9999" ;;
+                esac
+              else
+                # The label is on but its history is unreadable: post. The worst case is
+                # the review posted twice on a re-run, not a request dropped.
+                echo "::warning::could not read the PR's label history — posting without the re-review check"
+                SINCE="9999"
+              fi
+            fi
+          fi
+          export MARKER POSTED SINCE
+          if ! EXISTING=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews?per_page=100" --paginate --jq '
+            [.[] | select(.user.login == env.BOT_LOGIN and .commit_id == env.HEAD_SHA)
+             | select(env.SINCE == "" or (.submitted_at // "") > env.SINCE)
+             | (.body // "") as $b
+             | select(($b | contains(env.POSTED))
+                 or ((($b | contains(env.POSTED_PREFIX)) | not)
+                     and ((($b | split("\n") | .[0]) // "" | gsub("^\\s+|\\s+$"; "")) == env.MARKER)
+                     and (env.REQUIRE_VERDICT != "true" or (((.body // "") | gsub("<!--[\\s\\S]*?-->"; "") | split("\n") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0)) | (last // "")) as $line | env.VERDICT_LINES | split("\n") | any(.[]; . == $line)))))] | length' \
+            | awk '{s+=$1} END {print s+0}'); then
+            echo "::error::could not read the PR's reviews — not posting, so a re-run cannot post the review twice"
+            exit 1
+          fi
+          # quiet_verdicts: a verdict delivered as a check run counts as posted too — this
+          # lane's check on this head, from the harness App, after any re-review request.
+          if ! QUIET_EXISTING=$(gh api "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA/check-runs?check_name=$(jq -rn --arg n "$VERDICT_CHECK" '$n | @uri')&filter=all&per_page=100" --paginate --jq '
+            [.check_runs[] | select((.name == env.VERDICT_CHECK and ((.app.slug // "") | ascii_downcase) == (env.BOT_APP | ascii_downcase) and .status == "completed" and ((.output.title // "") | test("^Verdict: [A-Za-z][A-Za-z0-9_-]*$")) and ((env.SINCE // "") == "" or (.completed_at // "") > env.SINCE)))] | length' \
+            | awk '{s+=$1} END {print s+0}'); then
+            echo "::error::could not read the head's check runs — not posting, so a re-run cannot deliver the verdict twice"
+            exit 1
+          fi
+          EXISTING=$((EXISTING + QUIET_EXISTING))
+          if [ "$EXISTING" != "0" ]; then
+            echo "$NODE has already posted its review on $HEAD_SHA — not posting it again"
+            note "_The review for this head was already posted; nothing new was posted._"
+            exit 0
+          fi
+
+          # carry_verdicts: record the diff this verdict was given on (see the carry job).
+          case "${DIFF_HASH:-}" in *[!0-9a-f]*|"") DIFF_HASH="" ;; esac
+          if [ "${#DIFF_HASH}" != "64" ]; then DIFF_HASH=""; fi
+          DIFF_EXT="${DIFF_HASH:+$DIFF_EXT_SEP$DIFF_HASH}"
+          POSTED="$POSTED"$'\n'"$DIFF_PREFIX$NODE:${DIFF_HASH:-none} -->"
+          PAYLOAD=$(mktemp)
+          jq -c --arg sha "$HEAD_SHA" --arg head "$MARKER" \
+            '{commit_id: $sha, event, body: ($head + "\n\n" + .body), comments}' <<< "$REVIEW" > "$PAYLOAD"
+          # The posted marker goes on last, after any reshaping of the body below: it is
+          # an HTML comment, which every verdict test ignores, so a verdict line above it
+          # is still the review's last visible line.
+          RESP=$(mktemp)
+          post() {
+            jq -c --arg m "$POSTED" '.body += "\n\n" + $m' "$1" > "$1.out"
+            gh api --method POST "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews" --input "$1.out" > "$RESP" 2> "$ERR"
+          }
+          # Why a post failed, on one line. gh prints only "gh: <status> (HTTP <code>)" on
+          # stderr; GitHub's error body, with the reason, goes to stdout ($RESP).
+          why() {
+            local detail
+            detail=$(jq -r 'if type == "object" then [(.message // empty), ((.errors // [])[] | if type == "string" then . else (.message // tojson) end)] | join(" — ") else tojson end' "$RESP" 2> /dev/null) \
+              || detail=$(head -c 300 "$RESP")
+            printf '%s %s' "$(head -c 200 "$ERR")" "$detail" | tr '\n\r' '  ' | head -c 500 || true
+          }
+          # The review's own URL, from the API's response, for the job summary.
+          posted_note() {
+            URL=$(jq -r '.html_url // empty' "$RESP" 2> /dev/null || true)
+            if [ -n "$URL" ]; then note "**Review posted:** $URL"; else note "**Review posted** on $HEAD_SHA."; fi
+          }
+          # dispatch=: wake each target workflow now, rather than at its next scheduled
+          # run. One "<workflow file> <pr|->" per line; pr passes this PR as the `pr`
+          # input. Best effort: the target's own schedule still runs it.
+          dispatch_to() {
+            local WF WITH
+            while read -r WF WITH; do
+              [ -n "$WF" ] || continue
+              local ARGS=(-f ref="$BASE_BRANCH")
+              if [ "$WITH" = "pr" ]; then ARGS+=(-f "inputs[pr]=$PR"); fi
+              if GH_TOKEN="$DISPATCH_TOKEN" gh api --method POST "repos/$GITHUB_REPOSITORY/actions/workflows/$WF/dispatches" "${ARGS[@]}" > /dev/null 2> "$ERR"; then
+                if [ "$WITH" = "pr" ]; then echo "started $WF for #$PR"; else echo "started $WF"; fi
+              else
+                echo "::warning::could not start $WF ($(head -c 200 "$ERR" | tr '\n\r' '  ')) — its own schedule will run it"
+              fi
+            done <<< "$1"
+          }
+          # Move inline findings into the body, as a list before the verdict line (on a
+          # verdict lane) or at the end. $2 is a JSON array of the paths whose comments
+          # stay inline, or null to move every one. Nothing to move leaves the review as it is.
+          flatten() {
+            jq -c --argjson rv "$([ "$REQUIRE_VERDICT" = "true" ] && echo true || echo false)" --argjson keep "$2" '
+              def kept: $keep != null and (.path as $p | $keep | any(. == $p));
+              [.comments[] | select(kept | not)] as $moved
+              | if ($moved | length) == 0 then . else
+                  ("### Findings on unchanged lines\n\n" + ([$moved[] | "- `\(.path):\(.line)` — \(.body | gsub("\n"; " "))"] | join("\n"))) as $f
+                  | (.body | sub("\\s+$"; "") | split("\n")) as $l
+                  | .body = ((if $rv then ($l[:-1] + [$f, ""] + $l[-1:]) else ($l + ["", $f]) end) | join("\n"))
+                  | .comments = [.comments[] | select(kept)]
+                end' "$1"
+          }
+
+          # quiet_verdicts: a verdict that needs nothing from the author is delivered as a
+          # check run on the head, owned by the harness App — no timeline entry, no
+          # notification. The gate and the sweep read it like a verdict review.
+          lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+          QUIET_OK=""
+          if jq -e '(((.body // "") | gsub("<!--[\\s\\S]*?-->"; "") | split("\n") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0)) | (last // "")) as $line | env.QUIET_LINES | split("\n") | any(.[]; . == $line))' <<< "$REVIEW" > /dev/null; then
+            if [ -n "${MINTED_APP:-}" ] && [ "$(lower "$MINTED_APP")" != "$(lower "$BOT_APP")" ]; then
+              echo "::warning::the lane's token belongs to the App '$MINTED_APP', but identity.bot_login names '$BOT_APP' — no reader would trust its check, so the verdict is posted as a review"
+            else
+              QUIET_OK=1
+            fi
+          fi
+          if [ -n "$QUIET_OK" ]; then
+            QUIET=$(mktemp)
+            jq -c --arg name "$VERDICT_CHECK" --arg sha "$HEAD_SHA" --arg ext "gp-foundry:verdict:$NODE:$HEAD_SHA$DIFF_EXT" '
+              (.body | gsub("<!--[\\s\\S]*?-->"; "") | split("\n") | map(sub("\\s+$"; ""))) as $l
+              | ([$l | to_entries[] | select(.value | test("\\S")) | .key] | last) as $i
+              | ($l[$i] | gsub("^\\s+|\\s+$"; "")) as $v
+              | ($l[:$i] | join("\n") | sub("\\s+$"; "")) as $above
+              | [(.comments // [])[] | "- `\(.path):\(.line)` — \(.body | gsub("\n"; " "))"] as $f
+              | (if ($f | length) == 0 then $above
+                 else ($above + (if ($above | length) > 0 then "\n\n" else "" end) + "### Findings\n\n" + ($f | join("\n"))) end) as $b
+              | {name: $name, head_sha: $sha, status: "completed", conclusion: "success", external_id: $ext,
+                 output: {title: ("Verdict: " + ($v | ltrimstr("**Verdict:**") | gsub("^\\s+"; ""))),
+                          summary: (if ($b | length) == 0 then "(no findings)" else $b[0:65000] end)}}' <<< "$REVIEW" > "$QUIET"
+            if gh api --method POST "repos/$GITHUB_REPOSITORY/check-runs" --input "$QUIET" > "$RESP" 2> "$ERR"; then
+              echo "delivered the verdict on $HEAD_SHA as the check '$VERDICT_CHECK'"
+              URL=$(jq -r '.html_url // empty' "$RESP" 2> /dev/null || true)
+              if [ -n "$URL" ]; then note "**Verdict delivered as a check:** $URL"; else note "**Verdict delivered** as the check \`$VERDICT_CHECK\` on $HEAD_SHA."; fi
+              # A check run starts no gate run (a review would, by its event): nudge the
+              # gates to evaluate this PR now, and wake the dispatch= targets. Best effort.
+              dispatch_to "${QUIET_GATES:-}"
+              dispatch_to "${DISPATCH_TARGETS:-}"
+              exit 0
+            fi
+            echo "::error::could not deliver the verdict as a check: $(why)"
+            note "_No verdict was delivered: GitHub rejected the check run. See the job log._"
+            exit 1
+          fi
+          # GitHub rejects the whole review when one inline comment is on a file outside
+          # the PR's diff. Move those into the body before posting, from one read of the
+          # changed files. If that read fails, post as is: the 422 retry below still holds.
+          if [ "$(jq '.comments | length' "$PAYLOAD")" != "0" ]; then
+            if FILES=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/files?per_page=100" --paginate --jq '.[].filename' 2> "$ERR" \
+                | jq -R -s -c 'split("\n") | map(select(length > 0))'); then
+              flatten "$PAYLOAD" "$FILES" > "$PAYLOAD.post"
+              MOVED=$(( $(jq '.comments | length' "$PAYLOAD") - $(jq '.comments | length' "$PAYLOAD.post") ))
+              if [ "$MOVED" != "0" ]; then
+                echo "::notice::$MOVED inline comment(s) on files outside the PR's diff — posting them in the body instead"
+              fi
+            else
+              echo "::warning::could not read the PR's changed files ($(head -c 200 "$ERR" | tr '\n\r' '  ')) — posting the inline comments as they are"
+              cp "$PAYLOAD" "$PAYLOAD.post"
+            fi
+          else
+            cp "$PAYLOAD" "$PAYLOAD.post"
+          fi
+          if post "$PAYLOAD.post"; then
+            echo "posted the review on $HEAD_SHA"
+            posted_note
+            exit 0
+          fi
+
+          # A comment on a changed file but a line outside its hunks still gets the whole
+          # review rejected with a 422, and GitHub does not say which comment. Retry once
+          # with every inline finding moved into the body (built from the original, so the
+          # body holds one list). Any 422 with inline comments retries, whatever its
+          # wording ("Line could not be resolved", "Path could not be resolved", "must be
+          # part of the diff", ...): the retry posts the same findings unanchored, so the
+          # worst case is one more rejected POST. A 422 with no inline comments has
+          # nothing to move and fails below.
+          if grep -qs "HTTP 422" "$ERR" "$RESP" && [ "$(jq '.comments | length' "$PAYLOAD.post")" != "0" ]; then
+            echo "::warning::GitHub rejected an inline comment ($(why)) — posting the findings in the body instead"
+            flatten "$PAYLOAD" null > "$PAYLOAD.flat"
+            if post "$PAYLOAD.flat"; then
+              echo "posted the review on $HEAD_SHA, with its inline findings in the body"
+              posted_note
+              exit 0
+            fi
+          fi
+          echo "::error::could not post the review: $(why)"
+          note "_No review was posted: GitHub rejected it. See the job log._"
+          exit 1
+  approver_mark:
+    name: approver mark
+    runs-on: ubuntu-latest
+    if: ${{ always() && needs.approver_carry.result == 'success' && needs.approver_carry.outputs.count != '0' }}
+    permissions:
+      checks: write
+      actions: read
+      pull-requests: read
+    timeout-minutes: 5
+    needs:
+      - approver_carry
+      - approver
+    steps:
+      - name: Mark the heads this sweep covered
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRS: ${{ needs.approver_carry.outputs.prs }}
+          NODE: approver
+          BOT_LOGIN: agent-app[bot]
+          VERDICT_LINES: |-
+            **Verdict:** APPROVE
+            **Verdict:** REQUEST_CHANGES
+            **Verdict:** ESCALATE
+          JOB_PREFIX: "approver #"
+          SWEPT_CHECK: gp-foundry/swept (approver)
+          FAILED_CHECK: gp-foundry/sweep-failed (approver)
+          IDLE_CHECK: gp-foundry/sweep-idle (approver)
+          MAX_IDLE: "3"
+          MAX_FAILURES: "3"
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          VERDICT_CHECK: gp-foundry/verdict (approver)
+          BOT_APP: agent-app
+        run: |-
+          JOBS=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100" --paginate --jq '
+            .jobs[] | [(.conclusion // "none"), .name] | @tsv') || {
+            echo "::error::could not read this run's jobs — no head marked, so the next sweep will repeat them"
+            exit 1
+          }
+          publish() { # <check name> <sha> <title> <summary>
+            gh api --method POST "repos/$GITHUB_REPOSITORY/check-runs" \
+              -f name="$1" -f head_sha="$2" -f status=completed -f conclusion=neutral \
+              -f "output[title]=$3" -f "output[summary]=$4" >/dev/null
+          }
+          FAILED=0
+          while read -r NUM SHA SINCE; do
+            export SINCE="${SINCE:-}"
+            [ -n "$NUM" ] || continue
+            RESULT=$(awk -F'\t' -v n="$JOB_PREFIX$NUM" '$2 == n {print $1}' <<< "$JOBS" | tail -n 1)
+            case "$RESULT" in
+              success)
+                # The lane's post-condition: the bot's verdict on this head. A run that
+                # posted none had nothing to decide yet — leave it for the next sweep,
+                # not as a failure, but recorded: $MAX_FAILURES such runs on one head and
+                # the sweep stops (a role that always abstains would otherwise run every tick).
+                VERDICTS=$(SHA="$SHA" gh api "repos/$GITHUB_REPOSITORY/pulls/$NUM/reviews?per_page=100" --paginate --jq '
+                  [ .[] | select(.commit_id == env.SHA)
+                    | select((env.BOT_LOGIN == "" or .user.login == env.BOT_LOGIN)) | select((env.SINCE // "") == "" or (.submitted_at // "") > env.SINCE)
+                    | select((((.body // "") | gsub("<!--[\\s\\S]*?-->"; "") | split("\n") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0)) | (last // "")) as $line | env.VERDICT_LINES | split("\n") | any(.[]; . == $line))) ] | length
+                ' | awk '{s+=$1} END {print s+0}') || VERDICTS=""
+                # quiet_verdicts: a verdict delivered as the harness App's check run counts too.
+                if [ -n "$VERDICTS" ]; then
+                  QUIET_VERDICTS=$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/check-runs?check_name=$(jq -rn --arg n "$VERDICT_CHECK" '$n | @uri')&filter=all&per_page=100" --paginate --jq '
+                    [.check_runs[] | select((.name == env.VERDICT_CHECK and ((.app.slug // "") | ascii_downcase) == (env.BOT_APP | ascii_downcase) and .status == "completed" and ((.output.title // "") | test("^Verdict: [A-Za-z][A-Za-z0-9_-]*$")) and ((env.SINCE // "") == "" or (.completed_at // "") > env.SINCE)))] | length' | awk '{s+=$1} END {print s+0}') || QUIET_VERDICTS=""
+                  if [ -z "$QUIET_VERDICTS" ]; then VERDICTS=""; else VERDICTS=$((VERDICTS + QUIET_VERDICTS)); fi
+                fi
+                if [ -z "$VERDICTS" ]; then
+                  echo "::warning::#$NUM: could not read reviews on $SHA — left for the next sweep"
+                elif [ "$VERDICTS" = "0" ]; then
+                  # Retried — but counted, so a role that never posts a verdict is not
+                  # run on every tick forever. One check-run per such run; the selector
+                  # stops at $MAX_IDLE.
+                  PRIOR=$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/check-runs?per_page=100&filter=all" --paginate --jq '
+                    [.check_runs[] | select(.name == env.IDLE_CHECK and ((env.SINCE // "") == "" or (.started_at // "") > env.SINCE))] | length' 2>/dev/null | awk '{s+=$1} END {print s+0}') || PRIOR=0
+                  N=$((PRIOR + 1))
+                  if [ "$N" -ge "$MAX_IDLE" ]; then
+                    TITLE="$NODE stopped after $N runs without a verdict"
+                    SUMMARY="The $NODE lane ran $N times on $SHA and never posted a verdict there. It will not be run on this head again; push a new commit, or re-run the lane by hand, to try again."
+                  else
+                    TITLE="$NODE run $N of $MAX_IDLE posted no verdict"
+                    SUMMARY="The $NODE lane ran on $SHA and posted no verdict. The next sweep retries it; after $MAX_IDLE such runs it stops."
+                  fi
+                  if publish "$IDLE_CHECK" "$SHA" "$TITLE" "$SUMMARY"; then
+                    echo "::notice::#$NUM: no verdict posted on $SHA — recorded run $N of $MAX_IDLE without one"
+                  else
+                    echo "::error::#$NUM: could not record the verdict-less run on $SHA — its retries are not being counted"
+                    FAILED=1
+                  fi
+                  if [ "$N" -ge "$MAX_IDLE" ]; then
+                    # Visible where a failed head shows: the same sweep-failed record as a failed run.
+                    publish "$FAILED_CHECK" "$SHA" "$NODE gave up after $N runs without a verdict" "$SUMMARY" \
+                      || { echo "::error::#$NUM: could not record giving up on $SHA"; FAILED=1; }
+                    echo "#$NUM: gave up on $SHA after $N runs without a verdict"
+                  fi
+                elif publish "$SWEPT_CHECK" "$SHA" "Swept by $NODE" "The $NODE lane ran on $SHA and posted its verdict."; then
+                  echo "#$NUM: marked $SHA"
+                else
+                  echo "::error::#$NUM: could not publish the swept check on $SHA — the next sweep will repeat it"
+                  FAILED=1
+                fi ;;
+              failure|timed_out)
+                # One check-run per failed attempt; the selector counts them and stops at $MAX_FAILURES.
+                # filter=all, or GitHub returns only the newest one and the count never passes 1.
+                PRIOR=$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/check-runs?per_page=100&filter=all" --paginate --jq '
+                  [.check_runs[] | select(.name == env.FAILED_CHECK and ((env.SINCE // "") == "" or (.started_at // "") > env.SINCE))] | length' 2>/dev/null | awk '{s+=$1} END {print s+0}') || PRIOR=0
+                N=$((PRIOR + 1))
+                if [ "$N" -ge "$MAX_FAILURES" ]; then
+                  TITLE="$NODE gave up after $N failed runs"
+                  SUMMARY="The $NODE lane failed $N times on $SHA and will not be run on this head again. Push a new commit, or re-run the lane by hand, to try again."
+                else
+                  TITLE="$NODE run $N of $MAX_FAILURES failed"
+                  SUMMARY="The $NODE lane failed on $SHA. The next sweep retries it; after $MAX_FAILURES failures it stops."
+                fi
+                if publish "$FAILED_CHECK" "$SHA" "$TITLE" "$SUMMARY"; then
+                  echo "#$NUM: lane $RESULT — recorded failed run $N of $MAX_FAILURES on $SHA"
+                else
+                  echo "::error::#$NUM: could not record the failed run on $SHA — its retries are not being counted"
+                  FAILED=1
+                fi ;;
+              *)
+                echo "#$NUM: lane did not finish (${RESULT:-no job}) — left for the next sweep, not counted as a failure" ;;
+            esac
+          done < <(jq -r '.[] | "\(.number) \(.sha) \(.since // "")"' <<< "$PRS")
+          exit "$FAILED"
+  approver_explain:
+    name: approver explain
+    runs-on: ubuntu-latest
+    if: ${{ needs.approver_select.result == 'success' && needs.approver_select.outputs.waiting != '' && needs.approver_select.outputs.waiting != '[]' }}
+    permissions:
+      checks: read
+      actions: write
+    timeout-minutes: 5
+    needs:
+      - approver_select
+    steps:
+      - name: Show on gate's check why each head is waiting
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WAITING: ${{ needs.approver_select.outputs.waiting }}
+          GATE_WORKFLOW: gate.yml
+          GATE_CHECK: gp-foundry/approval (gate)
+          GATE_APP: agent-app
+          BASE_BRANCH: main
+        run: |-
+          # Only a changed reason starts a gate run: the check already saying it, or a
+          # result already on the head (the gate decides that), and nothing is sent.
+          # (A head held for a re-review gets no reason from the select job.)
+          ERR=$(mktemp)
+          CHECK_Q=$(jq -rn --arg n "$GATE_CHECK" '$n | @uri')
+          while IFS=$'\t' read -r NUM SHA TITLE; do
+            [ -n "$NUM" ] || continue
+            CUR=$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/check-runs?check_name=$CHECK_Q&filter=all&per_page=100" --jq '
+              [.check_runs[] | select(env.GATE_APP == "" or .app.slug == env.GATE_APP)] | sort_by(.id) | last
+              | if . == null then "none\t" else "\(.status)\t\(.output.title // "")" end') || {
+              echo "::warning::#$NUM: could not read $GATE_CHECK on $SHA — left for the next sweep"
+              continue
+            }
+            STATE=${CUR%%$'\t'*}
+            SHOWN=${CUR#*$'\t'}
+            if [ "$STATE" = "completed" ]; then echo "#$NUM: $GATE_CHECK has a result on $SHA — the gate's to change"; continue; fi
+            if [ "$SHOWN" = "$TITLE" ]; then echo "#$NUM: already shows: $TITLE"; continue; fi
+            if gh api --method POST "repos/$GITHUB_REPOSITORY/actions/workflows/$GATE_WORKFLOW/dispatches" \
+                -f ref="$BASE_BRANCH" -f "inputs[pr]=$NUM" -f "inputs[reason]=$TITLE" -f "inputs[reason_sha]=$SHA" > /dev/null 2> "$ERR"; then
+              echo "#$NUM: $TITLE"
+            else
+              echo "::warning::#$NUM: could not start $GATE_WORKFLOW ($(head -c 200 "$ERR" | tr '\n\r' '  ')) — the next sweep tries again"
+            fi
+          done < <(jq -r '.[] | [.number, .sha, .title] | @tsv' <<< "$WAITING")

@@ -645,7 +645,7 @@ describe('select="sweep" on pr-review', () => {
     builder  [type=producer, role="agents/roles/builder.md"]
     approver [type=pr-review, role="agents/roles/approver.md", context="pr-review", select="sweep", schedule="*/15 * * * *"]
     start    -> builder  [on="issues.opened"]
-    builder  -> approver [on="pull_request.opened"]
+    builder  -> approver
   }`;
   const wf = (dot = SWEEP) => workflow(dot, "approver");
 
@@ -695,7 +695,7 @@ describe('select="sweep" on pr-review', () => {
     });
 
     it("a half-configured sweep compiles as the plain event lane it was", () => {
-      const w = workflow(SWEEP.replace(', schedule="*/15 * * * *"', ""), "approver");
+      const w = workflow(SWEEP.replace(', schedule="*/15 * * * *"', "").replace("builder  -> approver", 'builder  -> approver [on="pull_request.opened"]'), "approver");
       expect(Object.keys(w.jobs)).toEqual(["approver"]);
       expect(w.on.pull_request.types).toContain("opened");
     });
@@ -1768,7 +1768,8 @@ describe("harness files come from the base ref, not the PR head", () => {
     expect(h.ref).toBe("${{ github.event.pull_request.base.ref }}");
     expect(h.path).toBe(".gp-foundry/harness");
     expect(h["fetch-depth"]).toBe(1);
-    expect(h["sparse-checkout"].split("\n").sort()).toEqual([".github/agent-setup", ".github/agents"]);
+    // A review lane also reads REVIEW.md: root files, the skills it may include, one at any depth.
+    expect(h["sparse-checkout"].split("\n")).toEqual(["/*", "!/*/", "/.claude/*", "!/.claude/*/", "/.github/*", "!/.github/*/", "/.github/agent-setup/", "/.github/agents/", "/.claude/skills/", "**/REVIEW.md"]);
     expect(h["persist-credentials"]).toBe(false);
     // The PR head is still what the agent works in.
     expect(stepNamed(j, "Checkout").with.ref).toBe("${{ github.event.pull_request.head.sha }}");
@@ -1787,11 +1788,19 @@ describe("harness files come from the base ref, not the PR head", () => {
     const dot = lane('prompt="prompts/review.md"').replace('role="agents/roles/reviewer.md"', 'role="roles/reviewer.md"');
     const j = job(dot);
     expect(stepNamed(j, "Run agent").with["prompt-override-file"]).toBe(".gp-foundry/harness/.github/prompts/review.md");
-    expect(stepNamed(j, "Checkout harness files (base ref)").with["sparse-checkout"].split("\n").sort()).toEqual([
-      ".github/agent-setup",
-      ".github/agents",
-      ".github/prompts",
-      ".github/roles",
+    expect(stepNamed(j, "Checkout harness files (base ref)").with["sparse-checkout"].split("\n")).toEqual([
+      "/*",
+      "!/*/",
+      "/.claude/*",
+      "!/.claude/*/",
+      "/.github/*",
+      "!/.github/*/",
+      "/.github/agent-setup/",
+      "/.github/agents/",
+      "/.github/prompts/",
+      "/.github/roles/",
+      "/.claude/skills/",
+      "**/REVIEW.md",
     ]);
   });
 
@@ -1808,7 +1817,7 @@ describe("harness files come from the base ref, not the PR head", () => {
 
   it("takes the vendored runtime actions from the base ref too", () => {
     const j = job(lane('gates="ci.yml"'), { runtime: { mode: "vendored" } });
-    expect(stepNamed(j, "Checkout harness files (base ref)").with["sparse-checkout"].split("\n")).toContain(".github/actions");
+    expect(stepNamed(j, "Checkout harness files (base ref)").with["sparse-checkout"].split("\n")).toContain("/.github/actions/");
     for (const s of j.steps.filter((x: any) => /wait-for-checks|agent-context|run-agent/.test(x.uses ?? ""))) {
       expect(s.uses).toMatch(/^\.\/\.gp-foundry\/harness\/\.github\/actions\//);
     }

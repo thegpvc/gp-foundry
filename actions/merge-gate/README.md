@@ -171,6 +171,26 @@ verdict among them), a label, a review request, a new commit, ready for review �
 run a scheduled pass for what has no usable event: CI finishing, a thread resolved,
 fork and Dependabot PRs.
 
+**The harness's own lane jobs are not CI** (`lane-checks`). A verdict sweep that a
+`pull_request` event starts runs its jobs as check runs on the PR's head. The compiler
+passes their names (`<node> select`, `rules`, `carry`, `mark`, `explain`, and the prefix
+`<node> #*` for the lane's per-PR job), and the gate leaves such runs out of the CI rollup
+and the required-checks test in every state — in progress (the lane wakes the gate from
+inside its own job), cancelled or failed (a superseded run stays on the head), and
+successful (they are not CI having passed: a head with no other check stays "unknown").
+Only runs the `github-actions` app wrote are left out, and only when their workflow run is of
+one of those lanes' own workflow files (`lane-workflows`, one read per run): a CI job that
+merely shares a name — `approver #99 integration tests` — still counts, as does a run whose
+workflow cannot be read.
+
+CI finishing has one supported event, for workflows GitHub Actions runs: with
+`recheck_on="CI, Lint"` on the gate node, the workflow also starts on `workflow_run`
+(`completed`) of those workflows, and evaluates the run's pull request
+(`github.event.workflow_run.pull_requests[0]`) at once. So a verdict written before CI
+ended is acted on when CI ends, not at the next tick. A run with no pull request (a
+fork's, a scheduled one) is skipped, and an external CI app raises no such event: the
+scheduled pass still covers both.
+
 The pass looks only at open PRs `bot-login` has reviewed — one search, which returns the
 head SHA, author and labels in the same call — plus dependabot's when the policy runs its
 lane. It evaluates a window of 20 of them per tick that advances once per schedule period
@@ -252,11 +272,42 @@ signoff_clears: [handoff-clauses, agent-escalate]   # optionally also: escalatio
   `trustedAuthorAssociations: []` (only the agent's verdict is an approval) a
   person can still answer an escalation, and still cannot override the agent's
   `REQUEST_CHANGES`.
+
+  **It also clears `protected-path` and `too-large` on that head.** Those two are
+  what a reviewer escalates a head for, so the person who answers the escalation
+  has answered them; the check says so and names the person (`protected-path` …
+  cleared by @person's sign-off of the escalation). Without this their approval
+  turned the check from "a human decides" into a plain `failure`. It is a fixed
+  set, those two clauses only, and it applies only to a head whose escalation a
+  person signed off. On any head the reviewer did not escalate — `APPROVE`,
+  `REQUEST_CHANGES`, no verdict — the two clauses decide exactly as before,
+  whoever approves, so they stay the backstop for a wrong `APPROVE`:
+
+  | Verdict on a protected-path or oversized head | No sign-off | A trusted person approves | Another App approves |
+  | --- | --- | --- | --- |
+  | `ESCALATE` | `action_required` | `success`, names the person | `action_required` |
+  | `APPROVE` | `failure` | `failure` | `failure` |
+  | `REQUEST_CHANGES` | `failure` | `failure` | `failure` |
+  | none | `failure` (or `neutral`, awaiting the approver) | the same | the same |
+
+  So listing `protected-path` / `too-large` under `handoff_clauses` is no longer
+  needed for this case, and is the looser choice: a handoff clause is cleared by
+  any sign-off, another App's included, whatever the reviewer's verdict — the
+  `APPROVE` row becomes `action_required` / `success` / `success`. Leave them out
+  of `handoff_clauses` to keep the backstop. A rule-decided `ESCALATE`
+  (`rule_verdicts=`) is an `ESCALATE` like any other here, and under
+  `handoff_clauses` it too needs a person: another App's approval never clears it
+  (see [Rule-decided verdicts](#rule-decided-verdicts-mode-rule-verdicts)).
 - `escalation-label` — a sign-off also clears an escalation label (`escalationLabels`),
   under the same two conditions as `agent-escalate`: a person's, with no change
   request from anyone after it. Left out, the label holds until it is removed,
   sign-off or not. List it when
-  automation applies the label on every `ESCALATE`.
+  automation applies the label on every `ESCALATE`. It clears the label's own
+  hold and nothing more: `protected-path` and `too-large` are cleared only under
+  `agent-escalate`, on a head whose verdict is `ESCALATE` (above). A label on a
+  head the reviewer approved, rejected or has not judged leaves those two rules
+  failing, whoever signs the label off; beside an `ESCALATE` verdict they clear
+  when the verdict's escalation is signed off.
 - `handoff-clauses` — the handoffs. Leave it out and a sign-off no longer clears them.
   This is the one thing another bot can sign off: a formal approval of the head from
   any other App on the repo clears a handoff clause, and a later change request
@@ -318,6 +369,12 @@ verdict when `verdict-checks` names it (the compiler writes it) and its app is
 review's event does, so the lane's post step dispatches the gate with the PR as its `pr`
 input (`pr-number` falls back to it). The scheduled pass covers a failed dispatch when the PR
 carries a bot review for its `reviewed-by:` search (a quiet lane with `requires_review=true`).
+For a quiet lane without it — no reviewer lane, so an approved PR carries no bot review —
+the compiler sets `verdict-scan: "true"`: the scheduled pass also lists the open PRs whose
+head carries a `verdict-checks` check from `verdict-app` (one paged GraphQL query over the
+open PRs, the 500 most recently changed, each head's check suites filtered to the check's
+name). It only adds candidates; every head is still judged on live state, and a failed scan
+leaves the search's candidates.
 
 **Waking your own workflows** (`dispatch=` on the gate). A workflow that acts on the gate's
 result — submitting a formal approval once the check passes, say — cannot rely on
@@ -333,12 +390,70 @@ verdict on a head is the newest of:
   (`**Verdict:** <WORD>`), at `submitted_at`; and
 - its verdict check runs (`GET /repos/{o}/{r}/commits/{head}/check-runs?check_name=<name>&filter=all`)
   with `app.slug` = the harness App, `status` = `completed` and `output.title` =
-  `Verdict: <WORD>`, at `completed_at`. `external_id` is `gp-foundry:verdict:<node>:<sha>`;
+  `Verdict: <WORD>`, at `completed_at`. `external_id` is `gp-foundry:verdict:<node>:<sha>` (followed by `:diff:<diff hash>` when the lane has `carry_verdicts=true`; read it as a prefix);
   `output.summary` is the review body without the verdict line.
 
 Filter by the app slug: anyone with a token that can write checks can create a run with
 the same name. With a re-review label on the PR, only records after the label was added
 count (see Re-review above).
+
+## Rule-decided verdicts (`mode: rule-verdicts`)
+
+The size and protected-path clauses hand a change to a person whatever a reviewer
+says. A verdict lane with `rule_verdicts="protected-path, too-large"` does not run
+its agent to restate that: a job ahead of the agent calls this action with
+`mode: rule-verdicts`, the heads the lane selected (`prs`) and the clauses that may
+decide (`rules`).
+
+In this mode the action is not a gate. It reads each PR's changed files — the same
+listing, globs and counting the gate's own clauses use (`ruleVerdict` in `gate.ts`) —
+and sets two outputs: `rule-decided`, the heads a rule decides, each with `rule` and
+a one-sentence `reason`; and `rule-remaining`, the rest. It writes nothing: the
+workflow posts the `**Verdict:** ESCALATE` review with the lane's own token, and the
+gate then reads that review as the bot's escalation (see the sign-off note below; the check is
+`action_required`; an escalated head is never merged). The gate still applies the
+clause itself, so a head this mode does not decide is held all the same.
+
+- **The policy is the base branch's.** The compiled job checks out `repo.base_branch`
+  before calling the action, on every trigger — a run started by a `pull_request`
+  event would otherwise read the PR's own copy.
+- **The reason quotes only the policy** (the matching pattern, the limit) and counts,
+  never a file name: it goes into a review body whose last visible line must stay the
+  verdict.
+- **Every doubt leaves the head to the agent**: a PR that cannot be read, a head that
+  moved since it was selected, a closed PR, no policy file on the base branch yet.
+
+**A rule verdict and a sign-off.** The review the workflow posts ends with
+`<!-- gp-foundry:rule-verdict:<node>:<clause> -->`. The gate reads that marker only from
+the verdict it already trusts (the bot's latest on the head) and only as the last thing in
+the body, where no agent's text can put it. Such an escalation is the clause's own handoff,
+not a reviewer's judgement: when the clause is one of `handoff_clauses`, is failing on the
+head, and **a person's** sign-off clears it (`signoff_clears` includes `handoff-clauses`,
+the default), the escalation is cleared with it and the check can pass. It has to be a
+person, by the same rule that answers any escalation: after an agent's `APPROVE`, another
+App's approval adds to a judgement that exists, and is enough for a handoff clause; after a
+rule verdict nothing has judged the head at all, so only a person can. Another App's
+approval on such a head signs off the clause and leaves the escalation standing
+(`action_required`). `agent-escalate` is not needed for it, and still
+governs an agent's own ESCALATE. A rule for a clause that is not a handoff clause stays an
+escalation like any other. Unchanged: the pipeline never merges a head whose verdict is
+escalate, rule-decided or not — the check passes and a person merges.
+
+`token` needs only `pull-requests: read`.
+
+## The newest rejection (`mode: latest-rejections`)
+
+Also not a gate run. A lane with `carry_verdicts=true` restates its earlier verdict on a
+new head whose diff is unchanged; an approval restated that way would be newer than any
+rejection made in between, and the gate takes the latest verdict. So before it carries an
+approval, the lane's job calls this action with the heads it selected (`prs`) and the
+gate's policy, checked out from the base branch. The `rejections` output maps each PR to
+the time of the newest rejection this policy counts — the same events the gate builds
+(`collectVerdictEvents`), the same markers (`rejection_body_regex` included), the same
+trust filter, PR comments only with `allow_comment_approvals` — or `""` for none. A policy
+file that is missing or does not parse, a pattern that does not compile, or a PR that
+cannot be read gives `"unreadable"`, and the lane then carries no approval. It reads only;
+`token` needs `pull-requests: read`.
 
 ## Verdict markers
 
@@ -385,7 +500,8 @@ one identity. A rejection counts from anyone, including the author.
 | `clean-rebase`| no       | Override the rebase check with `"true"`/`"false"`; inferred from mergeable state otherwise. |
 | `checks-token` | no      | Token for reading (and, in evaluate mode, writing) check runs; pass GITHUB_TOKEN. |
 | `verdicts`    | no       | The verdict words, approve / request changes / escalate (default `APPROVE,REQUEST_CHANGES,ESCALATE`). |
-| `mode`        | no       | `merge` (default when `merge` is unset) or `evaluate` (publish a check run per head, never merge). Not together with `merge`. |
+| `mode`        | no       | `merge` (default when `merge` is unset), `evaluate` (publish a check run per head, never merge), `rule-verdicts` (report which selected heads the policy already decides) or `latest-rejections` (report each PR's newest counted rejection); the last two are not gate runs. Not together with `merge`. |
+| `rules`, `prs` | rule-verdicts | Mode `rule-verdicts`: the clauses that may decide (`protected-path`, `too-large`) and the select job's JSON list of heads. See above. |
 | `check-name`  | evaluate | The check run evaluate mode publishes. |
 | `authors`, `opt-in-label`, `skip-labels`, `skip-bot-authors` | no | Evaluate-mode PR selection (comma-separated logins / labels; `"true"`). |
 | `rereview-label` | no   | With `merge`: the re-review label (see above). Empty: off. |
@@ -396,6 +512,7 @@ one identity. A rejection counts from anyone, including the author.
 
 `action`, `code`, `reason`, `label` (when labeling), and `merged` (`"true"` if
 this run merged the PR). Evaluate mode sets `evaluated` and `checks-written`.
+Mode `rule-verdicts` sets only `rule-decided` and `rule-remaining`.
 
 ## Policy file
 

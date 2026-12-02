@@ -120,6 +120,12 @@ takes an issue from triage to merge, plus the lanes that keep the factory health
 | ♻️ | retro | Scheduled: mine merged PRs/reviews/CI for recurring lessons; write them to team memory. |
 | 🔀 | merge_gate | **Policy gate, not a persona** — judges every PR in scope against the merge policy (approval, CI green, size, protected paths) and publishes the result as a check. With `merge="agent-only"` it also merges the PRs the pipeline wrote, or labels them `needs-rebase`/`needs-human`. A new harness starts with `merge="off"`. |
 
+A repo with a root `REVIEW.md` (the review instructions Claude Code Review reads) needs
+nothing more: every review lane takes it as its repo-specific review guidance, read from
+the PR's base branch so a PR cannot rewrite the rules it is reviewed under. A `REVIEW.md`
+in a subdirectory adds its rules when the PR changes files under that directory. Set
+`review_md=false` on a lane to leave it out.
+
 Roles are generic; a consumer repo supplies its stack (label strings, build/test commands,
 size thresholds, merge policy) via config and the `roles/*.md` overlay, never baked into the
 role's contract.

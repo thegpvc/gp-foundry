@@ -159,8 +159,17 @@ jobs:
           path: .gp-foundry/harness
           fetch-depth: 1
           sparse-checkout: |-
-            .github/agent-setup
-            .github/agents
+            /*
+            !/*/
+            /.claude/*
+            !/.claude/*/
+            /.github/*
+            !/.github/*/
+            /.github/agent-setup/
+            /.github/agents/
+            /.claude/skills/
+            **/REVIEW.md
+          sparse-checkout-cone-mode: false
           token: ${{ steps.app-token.outputs.token }}
           persist-credentials: false
       - name: Keep the harness copy out of the working tree
@@ -197,6 +206,7 @@ jobs:
           checks-token: ${{ github.token }}
           trusted-authors: agent-app[bot]
           trusted-framing: baseline
+          review-md-dir: .gp-foundry/harness
       - name: Run agent
         id: agent
         timeout-minutes: 15
@@ -221,6 +231,7 @@ jobs:
             The fence is required: a bare object at the very end is accepted as a fallback, but always use the fence.
             If the block is missing or is not valid JSON, nothing is posted.
           context-file: ${{ steps.ctx.outputs.context-file }}
+          review-md-file: ${{ steps.ctx.outputs.review-md-file }}
       - name: Post the review
         if: ${{ success() }}
         shell: bash

@@ -4,6 +4,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { fetchContext } from "./fetchers.js";
+import { reviewMdSection } from "./review-md.js";
 import {
   formatContext,
   TRUSTED_FRAMINGS,
@@ -117,6 +118,22 @@ async function run(): Promise<void> {
     const outPath = join(runnerTemp, "agent-context.txt");
     writeFileSync(outPath, formatted);
     core.setOutput("context-file", outPath);
+    // review-md-dir: the base ref's REVIEW.md, and the REVIEW.md of each subdirectory
+    // this PR changes a file under, as a prompt section. A rename counts under both
+    // names. No output when there is nothing to append, so run-agent adds nothing.
+    const reviewMdDir = core.getInput("review-md-dir");
+    if (reviewMdDir) {
+      const { section, warnings } = reviewMdSection(
+        reviewMdDir,
+        (data.files ?? []).flatMap((f) => (f.previous_filename ? [f.filename, f.previous_filename] : [f.filename])),
+      );
+      for (const warning of warnings) core.warning(`agent-context: ${warning}`);
+      if (section) {
+        const reviewPath = join(runnerTemp, "agent-review-md.txt");
+        writeFileSync(reviewPath, section);
+        core.setOutput("review-md-file", reviewPath);
+      }
+    }
     core.info(
       `Context written to ${outPath} (${Buffer.byteLength(formatted, "utf8")} bytes)` +
         (baseBranch ? ` [base: ${baseBranch}]` : "")

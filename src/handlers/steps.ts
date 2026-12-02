@@ -90,6 +90,33 @@ export function harnessFromBase(node: HarnessNode, prScoped = false): boolean {
 }
 
 /**
+ * Does this lane take the repository's `REVIEW.md` as review instructions?
+ * Every pr-review lane that reads its harness files from the base ref does,
+ * unless `review_md=false`. Only from that checkout: a pull request must not be
+ * able to rewrite the instructions it is reviewed under, so a lane without one
+ * (`harness_ref="head"`) reads no REVIEW.md at all.
+ */
+export function readsReviewMd(ctx: Pick<EmitContext, "node" | "harnessRoot">): boolean {
+  return ctx.node.type === "pr-review" && ctx.node.attrs.review_md !== false && !!ctx.harnessRoot;
+}
+
+/**
+ * What a cone-mode sparse checkout of these directories holds, as non-cone
+ * patterns (later ones win): the files at the root, the files directly in every
+ * directory above a listed one, and each listed directory whole.
+ */
+export function conePatterns(dirs: readonly string[]): string[] {
+  const parents = new Set<string>();
+  for (const d of dirs) {
+    const parts = d.split("/");
+    for (let i = 1; i < parts.length; i++) parents.add(parts.slice(0, i).join("/"));
+  }
+  // A directory name is literal: `odd[1]` unescaped is a character class that never matches it.
+  const lit = (d: string): string => d.replace(/[\\*?[\]!#]/g, "\\$&");
+  return ["/*", "!/*/", ...[...parents].sort().flatMap((p) => [`/${lit(p)}/*`, `!/${lit(p)}/*/`]), ...dirs.map((d) => `/${lit(d)}/`)];
+}
+
+/**
  * The second checkout: the base ref's harness directories, sparse and shallow,
  * into HARNESS_DIR. Returns the steps plus the EmitContext every later step
  * builder must use — its specDir / actionRef / harnessRoot point at the copy.
@@ -110,6 +137,16 @@ export function harnessCheckout(ctx: EmitContext, baseRef: string): { ctx: EmitC
   // Cone mode takes directories; drop any that sit inside another on the list.
   const all = [...dirs].sort();
   const sparse = all.filter((d) => !all.some((o) => o !== d && d.startsWith(`${o}/`)));
+  // A review lane reads the repo's REVIEW.md files (readsReviewMd): the root one,
+  // the root files and skills it may include, and one in any subdirectory. Cone
+  // mode cannot name a file at any depth, so this checkout spells out, as
+  // patterns, exactly what cone mode gave — the listed directories whole, and the
+  // files directly in each directory above them, the spec file among those: the
+  // step below takes a missing spec for "no harness yet" and falls back to the
+  // PR's own files — then every REVIEW.md. Checked out only: that fallback copy
+  // never takes them from the PR.
+  const reviewMd = readsReviewMd({ ...ctx, harnessRoot: HARNESS_DIR });
+  const checkedOut = reviewMd ? [...conePatterns([...sparse, ".claude/skills"]), "**/REVIEW.md"] : sparse;
 
   const steps: StepSpec[] = [
     {
@@ -119,7 +156,8 @@ export function harnessCheckout(ctx: EmitContext, baseRef: string): { ctx: EmitC
         ref: baseRef,
         path: HARNESS_DIR,
         "fetch-depth": 1,
-        "sparse-checkout": sparse.join("\n"),
+        "sparse-checkout": checkedOut.join("\n"),
+        ...(reviewMd ? { "sparse-checkout-cone-mode": false } : {}),
         token: tokenExpr(ctx),
         // Read once and never fetched from again: no credential is left behind.
         "persist-credentials": false,
@@ -255,6 +293,8 @@ export function contextStep(
     // default), or — for a lane re-reading its own output — a baseline.
     if (opts.framing === "baseline") withBlock["trusted-framing"] = "baseline";
   }
+  // REVIEW.md is resolved from the base-ref copy, never the PR's.
+  if (readsReviewMd(ctx)) withBlock["review-md-dir"] = HARNESS_DIR;
   return {
     uses: ctx.actionRef("agent-context"),
     id: "ctx",
@@ -289,6 +329,7 @@ export function runAgentStep(ctx: EmitContext, opts: { withContext: boolean; out
   // repo_guides=false: keep the repo's CLAUDE.md / AGENTS.md out of every turn.
   if (node.attrs.repo_guides === false) withBlock["repo-guides"] = "false";
   if (opts.withContext) withBlock["context-file"] = "${{ steps.ctx.outputs.context-file }}";
+  if (opts.withContext && readsReviewMd(ctx)) withBlock["review-md-file"] = "${{ steps.ctx.outputs.review-md-file }}";
   // Optional repo-wide conventions string from config (inserted before the scope).
   if (cfg.agent.conventions) withBlock["conventions"] = cfg.agent.conventions;
   // Extra secrets exposed in the agent's environment: the global config.agent.secrets

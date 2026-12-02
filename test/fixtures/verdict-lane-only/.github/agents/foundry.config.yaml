@@ -1,0 +1,18 @@
+# The harness issue #66 describes: one verdict lane and the single gate, no
+# reviewer lane, with every option that makes that work turned on. A snapshot of
+# the generated workflows, drift-checked by test/verdict-lane-only.test.ts and
+# linted by CI (actionlint) like the examples — the only checked-in output that
+# holds the rules job, the carry job, an event-started sweep and recheck_on.
+name: verdict-lane-only
+identity:
+  app_id_secret: AGENT_APP_ID
+  app_key_secret: AGENT_APP_PRIVATE_KEY
+  bot_login: agent-app[bot]
+  git_name: agent-app[bot]
+repo:
+  base_branch: main
+labels:
+  re_review: re-review
+rollout: {}
+runtime:
+  ref: fixture-ref

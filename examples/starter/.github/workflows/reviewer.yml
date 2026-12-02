@@ -30,7 +30,7 @@ jobs:
     steps:
       - name: Is this PR in scope?
         id: scope
-        uses: thegpvc/gp-foundry/actions/pr-scope@v0.9.2
+        uses: thegpvc/gp-foundry/actions/pr-scope@v0.10.0
         with:
           number: ${{ github.event.pull_request.number }}
           token: ${{ github.token }}
@@ -62,8 +62,17 @@ jobs:
           path: .gp-foundry/harness
           fetch-depth: 1
           sparse-checkout: |-
-            .github/agent-setup
-            .github/agents
+            /*
+            !/*/
+            /.claude/*
+            !/.claude/*/
+            /.github/*
+            !/.github/*/
+            /.github/agent-setup/
+            /.github/agents/
+            /.claude/skills/
+            **/REVIEW.md
+          sparse-checkout-cone-mode: false
           token: ${{ secrets.AGENT_PAT }}
           persist-credentials: false
       - name: Keep the harness copy out of the working tree
@@ -92,7 +101,7 @@ jobs:
         uses: ./.gp-foundry/harness/.github/agent-setup
       - name: Fetch context
         id: ctx
-        uses: thegpvc/gp-foundry/actions/agent-context@v0.9.2
+        uses: thegpvc/gp-foundry/actions/agent-context@v0.10.0
         with:
           type: pr-diff
           number: ${{ github.event.pull_request.number }}
@@ -100,9 +109,10 @@ jobs:
           checks-token: ${{ github.token }}
           trusted-authors: agent-bot
           trusted-framing: baseline
+          review-md-dir: .gp-foundry/harness
       - name: Run agent
         timeout-minutes: 15
-        uses: thegpvc/gp-foundry/actions/run-agent@v0.9.2
+        uses: thegpvc/gp-foundry/actions/run-agent@v0.10.0
         with:
           role-file: .gp-foundry/harness/.github/agents/roles/reviewer.md
           model: claude-opus-4-8
@@ -111,3 +121,4 @@ jobs:
           claude-code-oauth-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           github-token: ${{ secrets.AGENT_PAT }}
           context-file: ${{ steps.ctx.outputs.context-file }}
+          review-md-file: ${{ steps.ctx.outputs.review-md-file }}

@@ -25,7 +25,7 @@ export const KNOWN_NODE_ATTRS: ReadonlySet<string> = new Set([
   "permissions", "on_complete_label", "cancel_in_progress", "checkout",
   "title", "harness_ref", "persist_credentials", "repo_guides", "runs_on", "opt_in_label",
   "mode", "merge", "check_name", "requires_review", "post", "post_marker", "quiet_verdicts", "verdict_check", "no_changes_comment", "comment_target", "dispatch",
-  "hold_on_review_requests", "explain_on", "bot_schedule", "merge_bots",
+  "hold_on_review_requests", "explain_on", "bot_schedule", "merge_bots", "wait_for", "rule_verdicts", "recheck_on", "carry_verdicts", "review_md",
 ]);
 
 /** Every attribute an edge may carry. */
@@ -432,7 +432,7 @@ export function noChangesCommentOf(node: HarnessNode): { body: string; target: "
  *
  * The check: name `verdict_check=` (default `gp-foundry/verdict (<node>)`),
  * conclusion `success`, title `Verdict: <WORD>`, summary the review's body
- * without its verdict line, external_id `gp-foundry:verdict:<node>:<sha>`.
+ * without its verdict line, external_id `gp-foundry:verdict:<node>:<sha>` (with carry_verdicts=, followed by `:diff:<diff hash>`).
  * Only a check whose app is the harness App counts as a verdict (the App's slug
  * is identity.bot_login without `[bot]`).
  *
@@ -541,6 +541,332 @@ export function explainedGatesOf(nodes: HarnessNode[]): HarnessNode[] {
 export function dispatchedSweepsOf(nodes: HarnessNode[]): HarnessNode[] {
   const named = new Set(nodes.flatMap((n) => dispatchRaw(n)));
   return nodes.filter((n) => isSweep(n) && named.has(n.id));
+}
+
+// ── a sweep started by an event (#66) ────────────────────────────────────────
+
+/**
+ * The entry events that may start a sweep for ONE pull request: it opens, its
+ * head moves (`push` reaches a PR lane as synchronize), or it leaves draft.
+ * Nothing else: a label or a review is not a new head to decide.
+ */
+export const SWEEP_START_EVENTS: ReadonlySet<string> = new Set([
+  "pull_request.opened",
+  "pull_request.synchronize",
+  "pull_request.ready_for_review",
+  "push",
+]);
+
+/** The events one edge names in `on=`. */
+export function edgeEvents(edge: HarnessEdge): string[] {
+  return (edge.on ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+}
+
+/** `on="workflow_dispatch"` alone: a scheduled node's workflow already has that trigger. */
+export function isRedundantScheduleEdge(edge: HarnessEdge): boolean {
+  const events = edgeEvents(edge);
+  return events.length > 0 && events.every((ev) => ev === "workflow_dispatch" || ev === "schedule");
+}
+
+/** The triggers every scheduled node's workflow already has: naming one on an edge adds nothing and costs nothing. */
+const SCHEDULED_ALREADY: ReadonlySet<string> = new Set(["schedule", "workflow_dispatch"]);
+
+/** The events of an edge that would be NEW triggers for a scheduled node. */
+export function addedEvents(edge: HarnessEdge): string[] {
+  return edgeEvents(edge).filter((ev) => !SCHEDULED_ALREADY.has(ev));
+}
+
+/**
+ * Is this edge a supported event start for a sweep? Every event it adds is one
+ * of SWEEP_START_EVENTS (`schedule` and `workflow_dispatch` beside them are the
+ * triggers the sweep already has), and it has no `when=`.
+ */
+export function isSweepStartEdge(node: HarnessNode, edge: HarnessEdge): boolean {
+  const events = addedEvents(edge);
+  return isSweep(node) && events.length > 0 && !edge.when && events.every((ev) => SWEEP_START_EVENTS.has(ev));
+}
+
+/**
+ * `start -> approver [on="pull_request.opened, pull_request.synchronize"]` into a
+ * sweep (#66): beside its cron, the sweep is started for the event's PR alone —
+ * its single-PR path (the `pr` dispatch input), in that PR's own concurrency
+ * slot, a newer event cancelling the run it supersedes. Returns the pull_request
+ * action names the workflow receives (ready_for_review is always among them: a
+ * draft is never selected, so the sweep must hear the draft end). Empty: not
+ * started by events — the sweep compiles exactly as before.
+ */
+export function sweepStartEventsOf(node: HarnessNode, inEdges: HarnessEdge[]): string[] {
+  const out: string[] = [];
+  for (const e of inEdges) {
+    if (!isSweepStartEdge(node, e)) continue;
+    for (const ev of addedEvents(e)) {
+      const action = ev === "push" ? "synchronize" : ev.slice("pull_request.".length);
+      if (!out.includes(action)) out.push(action);
+    }
+  }
+  if (out.length && !out.includes("ready_for_review")) out.push("ready_for_review");
+  return out;
+}
+
+// ── recheck_on= (#66) ────────────────────────────────────────────────────────
+
+/**
+ * The PR a completed workflow run belongs to, in a `workflow_run` event: its
+ * first associated pull request, taken only from a run of this repository's own
+ * branch (a fork's run names no PR of ours to trust). Falsy otherwise — a fork's
+ * run, a scheduled or push run, any other event.
+ */
+export const WORKFLOW_RUN_PR =
+  "(github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow_run.pull_requests[0].number)";
+
+/**
+ * `recheck_on="CI, Lint"` on a single gate: workflow NAMES (their `name:`, as
+ * GitHub's `workflow_run` trigger takes them). When a run of one of them
+ * completes for a pull request, the gate evaluates that PR at once, so a verdict
+ * that landed before CI finished does not wait for the gate's cron. No event
+ * exists for "the head's checks have all concluded"; a workflow finishing is the
+ * supported one that comes closest, and the gate — which judges live state — is
+ * simply asked again each time one does. Throws on a malformed value.
+ */
+export function parseRecheckOn(node: HarnessNode): string[] {
+  const raw = node.attrs.recheck_on;
+  if (raw === undefined) return [];
+  const where = `node '${node.id}': recheck_on=`;
+  if (typeof raw !== "string" || !raw.trim()) throw new Error(`${where} must be a non-empty list of workflow names like "CI, Lint"`);
+  const out: string[] = [];
+  for (const name of raw.split(",").map((s) => s.trim()).filter(Boolean)) {
+    if (/[\u0000-\u001f\u007f]/.test(name)) throw new Error(`${where} '${name}' is not a single-line workflow name`);
+    if (/\.ya?ml$/i.test(name)) throw new Error(`${where} '${name}' is a workflow file — GitHub's workflow_run trigger takes the workflow's name (its \`name:\`), not its file`);
+    if (!out.includes(name)) out.push(name);
+  }
+  if (!out.length) throw new Error(`${where} names no workflow`);
+  return out;
+}
+
+/** parseRecheckOn for emitters: on a scheduled single gate only; malformed reads as off (validate() reports it). */
+export function recheckOnOf(node: HarnessNode): string[] {
+  if (node.type !== "merge-gate" || mergeSettingOf(node) === undefined || node.attrs.schedule === undefined) return [];
+  try {
+    return parseRecheckOn(node);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * The PR a single gate's run is about, as a GitHub expression (no `${{ }}`):
+ * the event's, then (recheck_on=) the completed workflow run's, then (a gate
+ * that takes one by dispatch) the `pr` input. Empty on the scheduled pass.
+ */
+export function gatePrExpr(node: HarnessNode, takesDispatchPr: boolean): string {
+  const recheck = recheckOnOf(node).length > 0;
+  // The workflow_run term is `false` when it does not apply; a last `''` keeps that from being the value.
+  return ["github.event.pull_request.number", ...(recheck ? [WORKFLOW_RUN_PR] : []), ...(takesDispatchPr ? ["inputs.pr"] : recheck ? ["''"] : [])].join(" || ");
+}
+
+// ── wait_for= (#66) ──────────────────────────────────────────────────────────
+
+/** One check a sweep waits for before it selects a head. */
+export interface WaitForSpec {
+  /** The check-run's name. */
+  name: string;
+  /** Seconds, from the PR's last change, after which a check that never appeared is not waited for. */
+  graceSeconds: number;
+  /** `name@app`: only a run this app wrote counts. Unpinned: a run of that name from any app. */
+  app?: string;
+}
+
+/** The appear-grace of a wait_for= entry with no `?N`: wait-for-checks' own default, as for gates=. */
+export const WAIT_FOR_DEFAULT_GRACE = 90;
+
+/** How long a run for ONE PR waits, in its select job, for the named checks to conclude. */
+export const WAIT_FOR_SECONDS = 900;
+
+/**
+ * `wait_for="review-bot, lint / eslint?300"` on a sweep: the checks the verdict
+ * depends on. A head is ready once each has reported — its newest run on the
+ * head is completed — instead of once every check run on the head has; the rest
+ * of CI is left to the gate. An entry is a check-run name (never a workflow
+ * file: a sweep reads check runs), with gates=' `?N`: the seconds a check may
+ * take to APPEAR before the sweep stops waiting for it, counted from the PR's
+ * last change (default 90, as for gates=). `name@app-slug` counts only a run
+ * that app wrote (a trailing `@slug` with no space before it; `@@` is a literal
+ * `@`, for a name that would otherwise read as a pin); an unpinned name is satisfied by a run from ANY app, which
+ * includes a job of that name a pull request adds to its own workflows.
+ * Throws on a malformed value.
+ */
+export function parseWaitFor(node: HarnessNode): WaitForSpec[] {
+  const raw = node.attrs.wait_for;
+  if (raw === undefined) return [];
+  const where = `node '${node.id}': wait_for=`;
+  if (typeof raw !== "string" || !raw.trim()) throw new Error(`${where} must be a non-empty string of check-run names like "review-bot, lint?300"`);
+  const out: WaitForSpec[] = [];
+  for (const entry of raw.split(",").map((s) => s.trim()).filter(Boolean)) {
+    const [rawName, ...options] = entry.split("?");
+    // `<name>@<app-slug>` pins who wrote the check, as the merge policy's required_checks does.
+    // Check names contain `@` too (`build (node@20)`, `test @ ubuntu`), so the pin is
+    // only a TRAILING `@<slug>`: a valid app slug to the end of the entry, with no
+    // whitespace and no second `@` before it. Any other `@` is part of the name. A
+    // name that itself ends that way is written with the `@` doubled (`lint@@v2`).
+    const full = rawName!.trim();
+    const pin = /^(.*[^\s@])@([A-Za-z0-9][A-Za-z0-9-]*)$/.exec(full);
+    const name = (pin ? pin[1]! : full).replace(/@@/g, "@");
+    const app = pin ? pin[2]! : undefined;
+    if (!name) throw new Error(`${where} entry '${entry}' names no check`);
+    // One line of printable text: it is compared against check-run names in a script's env.
+    if (/[\u0000-\u001f\u007f]/.test(name)) throw new Error(`${where} entry '${entry}' is not a single-line check-run name`);
+    if (/\.ya?ml$/i.test(name)) {
+      throw new Error(`${where} entry '${name}' is a workflow file — a sweep waits on check runs; name the check (the job's name) instead`);
+    }
+    if (options.length > 1 || (options.length === 1 && !/^[1-9]\d*$/.test(options[0]!.trim()))) {
+      throw new Error(`${where} entry '${entry}' has a bad suffix — expected '?<seconds>' (a whole number >= 1), e.g. "${name}?300"`);
+    }
+    if (out.some((o) => o.name === name)) throw new Error(`${where} names '${name}' twice`);
+    out.push({ name, graceSeconds: options.length ? Number(options[0]!.trim()) : WAIT_FOR_DEFAULT_GRACE, ...(app ? { app: app.toLowerCase() } : {}) });
+  }
+  if (!out.length) throw new Error(`${where} has no entries`);
+  return out;
+}
+
+/**
+ * parseWaitFor for emitters, on a sweep only. A malformed value is validate()'s
+ * to report and compiles to no wait_for: the sweep then waits for every check,
+ * which is the stricter rule.
+ */
+export function waitForOf(node: HarnessNode): WaitForSpec[] {
+  if (!isSweep(node)) return [];
+  try {
+    return parseWaitFor(node);
+  } catch {
+    return [];
+  }
+}
+
+// ── rule_verdicts= (#66) ─────────────────────────────────────────────────────
+
+/**
+ * The merge-policy clauses a verdict can be decided by without the agent: the
+ * ones that hand a change to a person whatever a reviewer says. The same names
+ * the merge gate gives its clauses (and its `handoff_clauses`).
+ */
+export const RULE_VERDICT_RULES = ["protected-path", "too-large"] as const;
+export type RuleVerdictRule = (typeof RULE_VERDICT_RULES)[number];
+
+/** `rule_verdicts="protected-path, too-large"`. Throws on a malformed value. */
+export function parseRuleVerdicts(node: HarnessNode): RuleVerdictRule[] {
+  const raw = node.attrs.rule_verdicts;
+  if (raw === undefined) return [];
+  const where = `node '${node.id}': rule_verdicts=`;
+  if (typeof raw !== "string" || !raw.trim()) throw new Error(`${where} must be a non-empty list of policy rules: ${RULE_VERDICT_RULES.join(", ")}`);
+  const out: RuleVerdictRule[] = [];
+  for (const entry of raw.split(",").map((s) => s.trim()).filter(Boolean)) {
+    if (!(RULE_VERDICT_RULES as readonly string[]).includes(entry)) {
+      throw new Error(`${where} '${entry}' is not a rule a verdict can be decided by — only ${RULE_VERDICT_RULES.join(" and ")}, the policy clauses that hand a change to a person`);
+    }
+    if (!out.includes(entry as RuleVerdictRule)) out.push(entry as RuleVerdictRule);
+  }
+  if (!out.length) throw new Error(`${where} has no entries`);
+  return out;
+}
+
+/**
+ * The policy file a lane's rule verdicts are computed from: its own `policy=`,
+ * else the policy of the graph's merge gates when they all name the same one.
+ * Undefined: none, or the gates disagree — validate() asks for `policy=`.
+ */
+export function ruleVerdictPolicyOf(node: HarnessNode, nodes: HarnessNode[]): string | undefined {
+  if (node.files.policy) return node.files.policy;
+  const policies = new Set(nodes.filter((n) => n.type === "merge-gate" && n.files.policy).map((n) => n.files.policy!));
+  return policies.size === 1 ? [...policies][0] : undefined;
+}
+
+/**
+ * `rule_verdicts=` on a verdict lane (a sweep with post="review"), #66: where
+ * the merge policy's protected paths or size limit already hand a head to a
+ * person, a `<node>_rules` job posts the lane's ESCALATE verdict with the rule
+ * as the reason and the agent is not run on that head. Computed from the BASE
+ * branch's policy file, never the PR's copy. Undefined: off, or not fully
+ * formed (validate() reports it) — the agent then decides every head, as before.
+ */
+export function ruleVerdictsOf(node: HarnessNode, nodes: HarnessNode[]): { rules: RuleVerdictRule[]; policy: string } | undefined {
+  if (node.attrs.rule_verdicts === undefined || !isSweep(node) || !postsReview(node)) return undefined;
+  let rules: RuleVerdictRule[];
+  try {
+    rules = parseRuleVerdicts(node);
+  } catch {
+    return undefined;
+  }
+  const policy = ruleVerdictPolicyOf(node, nodes);
+  return policy ? { rules, policy } : undefined;
+}
+
+/** The job that posts a lane's rule-decided verdicts, between its select job and the lane. */
+export function rulesJobId(node: HarnessNode): string {
+  return `${node.id}_rules`;
+}
+
+// ── carry_verdicts= (#66 F) ──────────────────────────────────────────────────
+
+/**
+ * `carry_verdicts=true` on a verdict lane (a sweep with post="review"): when a
+ * push leaves the PR's own diff unchanged — a rebase, a merge from the base
+ * branch — a `<node>_carry` job restates the lane's previous verdict on the new
+ * head and the agent is not run there. Each verdict the lane posts records the
+ * hash of the diff it was given on; only a hash and a verdict written by the
+ * harness's own identity count. Needs identity.bot_login (validate() errors
+ * without it, and it then compiles to off).
+ *
+ * The sweep's counterpart of an event lane's skip="unchanged-diff", which
+ * carries a review; this one carries the decision.
+ */
+export function carriesVerdicts(node: HarnessNode, cfg: FoundryConfig): boolean {
+  return node.attrs.carry_verdicts === true && isSweep(node) && postsReview(node) && !!cfg.identity?.bot_login;
+}
+
+/** The job that carries a lane's verdicts across an unchanged diff: after the rules job, before the lane. */
+export function carryJobId(node: HarnessNode): string {
+  return `${node.id}_carry`;
+}
+
+/**
+ * `<!-- gp-foundry:verdict-diff:` — the prefix of the marker a verdict review
+ * ends with under carry_verdicts=, completed as `<node>:<diff hash> -->` (or
+ * `<node>:none -->` when the hash could not be computed). Always the LAST such
+ * marker in the body is the harness's: it is appended after everything an agent wrote.
+ */
+export const VERDICT_DIFF_MARKER_PREFIX = "<!-- gp-foundry:verdict-diff:";
+
+/** `<!-- gp-foundry:carried:` — on a carried verdict review, completed as `<node>:<the commit it was carried from> -->`. */
+export const CARRIED_MARKER_PREFIX = "<!-- gp-foundry:carried:";
+
+/** In a quiet verdict check's external_id (`gp-foundry:verdict:<node>:<sha>:diff:<hash>`): what precedes the diff hash. */
+export const VERDICT_DIFF_EXTERNAL_ID_SEP = ":diff:";
+
+/** The job the carry job takes its heads from: the rules job when rule_verdicts= is on (rules run first), else the select job. */
+export function carryInputJobId(node: HarnessNode, nodes: HarnessNode[]): string {
+  return ruleVerdictsOf(node, nodes) ? rulesJobId(node) : preJobId(node);
+}
+
+/**
+ * The job a sweep lane's matrix comes from (and its mark job reads): the last
+ * of the jobs that may decide a head without the agent — the carry job
+ * (carry_verdicts=), else the rules job (rule_verdicts=) — else the select job.
+ */
+export function laneFeedJobId(node: HarnessNode, nodes: HarnessNode[], cfg?: FoundryConfig): string {
+  if (cfg && carriesVerdicts(node, cfg)) return carryJobId(node);
+  return ruleVerdictsOf(node, nodes) ? rulesJobId(node) : preJobId(node);
+}
+
+/** `<!-- gp-foundry:rule-verdict:` — the prefix of the marker on a rule-decided verdict, completed as `<node>:<rule> -->`. */
+export const RULE_VERDICT_MARKER_PREFIX = "<!-- gp-foundry:rule-verdict:";
+
+/**
+ * The job names (check-run names) of a sweep's own workflow, apart from its
+ * per-PR lane jobs (sweepJobNamePrefix). In a run an event started they sit on
+ * the PR's head like CI does, and are not CI.
+ */
+export function sweepOwnJobNames(node: HarnessNode): string[] {
+  return [`${node.id} select`, `${node.id} rules`, `${node.id} carry`, `${node.id} mark`, `${node.id} explain`];
 }
 
 // ── dispatch= ────────────────────────────────────────────────────────────────

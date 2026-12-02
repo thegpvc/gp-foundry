@@ -22,12 +22,14 @@ This is a Node20 JavaScript action authored in TypeScript
 | `trusted-authors`    | no       | `""`     | Comma-separated logins whose posts are the harness's own output; framed as the agent's work item rather than as untrusted input. See below. |
 | `trusted-framing`    | no       | `"work-item"` | How a `trusted-authors` post is framed: `work-item` (act on it) or `baseline` (the agent's own previous output, to compare against). Any other value fails the step. See below. |
 | `sanitize`           | no       | `"true"` | Neutralize prompt-injection in untrusted text before it lands in the context file. See below. |
+| `review-md-dir`      | no       | `""`     | Directory to read the repository's `REVIEW.md` from (with its `@file` includes, and the `REVIEW.md` of each subdirectory the PR changes a file under), as Claude Code Review resolves it. The compiler passes the base-ref harness checkout for a `pr-review` lane, never the PR's working tree. |
 
 ## Outputs
 
 | Name           | Description |
 | -------------- | ----------- |
 | `context-file` | Absolute path to the formatted context file (written under `$RUNNER_TEMP`, falling back to the OS temp dir). |
+| `review-md-file` | With `review-md-dir`: path to the `REVIEW.md` prompt section (a fixed preamble, then the instructions) for run-agent's `review-md-file`. Empty when there is no `REVIEW.md` or a limit skipped it. |
 
 ## Context types
 
