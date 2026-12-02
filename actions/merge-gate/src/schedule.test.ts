@@ -36,7 +36,7 @@ interface FakePr {
   verdict?: "APPROVE" | "REQUEST_CHANGES";
   user?: string;
   state?: string;
-  ci?: "success" | "in_progress";
+  ci?: "success" | "in_progress" | "none";
   /** pulls.get throws this many more times. */
   failReads?: number;
   /** More check runs on the current head (other workflows' jobs, the gate's own job). */
@@ -239,7 +239,7 @@ class World {
               .filter((c) => c.sha === ref)
               .map((c) => ({ id: c.id, name: c.name, status: c.status, conclusion: c.conclusion, app: { slug: c.app }, output: c.output }));
             const extra = (pr?.extra ?? []).map((c, i) => ({ id: 1000 + i, ...c, app: { slug: c.app ?? "github-actions" }, output: c.output ?? {} }));
-            const all = [ci, ...extra, ...gate];
+            const all = [...(pr?.ci === "none" ? [] : [ci]), ...extra, ...gate];
             return { check_runs: check_name ? all.filter((c) => c.name === check_name) : all };
           }),
           create: call("checks.create", ({ head_sha, name, status, conclusion, output }: any) => {
@@ -274,7 +274,7 @@ const POLICY = {
 let run = 0;
 function tick(
   w: World,
-  opts: { prNumber?: number; budgetSeconds?: number; merge?: "off" | "agent-only"; rotation?: number; rollout?: { skipLabel?: string; authors?: string[] }; rereview?: boolean; quiet?: boolean; scan?: boolean; self?: { runId?: string; jobCheckName?: string }; waiting?: { title: string; sha: string } } = {},
+  opts: { prNumber?: number; budgetSeconds?: number; merge?: "off" | "agent-only"; rotation?: number; rollout?: { skipLabel?: string; authors?: string[] }; rereview?: boolean; quiet?: boolean; scan?: boolean; lanes?: string[]; self?: { runId?: string; jobCheckName?: string }; waiting?: { title: string; sha: string } } = {},
 ) {
   const o = w.octokit();
   const before = w.total();
@@ -283,7 +283,7 @@ function tick(
     checksOctokit: o,
     owner: "o",
     repo: "r",
-    policy: { ...POLICY, ...(opts.rereview ? { rereviewLabel: "re-review" } : {}), ...(opts.quiet ? { verdictChecks: [QUIET_CHECK], verdictApp: QUIET_APP } : {}) },
+    policy: { ...POLICY, ...(opts.rereview ? { rereviewLabel: "re-review" } : {}), ...(opts.quiet ? { verdictChecks: [QUIET_CHECK], verdictApp: QUIET_APP } : {}), ...(opts.lanes ? { laneChecks: opts.lanes } : {}) },
     checkName: CHECK,
     checkApp: APP,
     baseBranch: "main",
@@ -824,6 +824,61 @@ describe("the gate's job shares its node's name: its own runs are told apart by 
     w.add({ number: 1, reviewed: true, verdict: "APPROVE", extra: [{ name: "gate", status: "completed", conclusion: "failure", details_url: runUrl(7777) }] });
     await tick(w, { prNumber: 1, self: VERIFY });
     expect(current(w, 1, "success")).toBe(true);
+  });
+});
+
+describe("lane-checks: the jobs of an event-started verdict sweep on the head are not CI (#66)", () => {
+  const LANES = ["approver select", "approver rules", "approver carry", "approver mark", "approver explain", "approver #*"];
+  const job = (name: string, status: string, conclusion: string | null, app?: string) => ({ name, status, conclusion, ...(app ? { app } : {}) });
+
+  it("the lane has posted its verdict and woken the gate while its own job is still in progress: the gate does not hold on it", async () => {
+    const w = new World();
+    w.add({ number: 1, reviewed: true, verdict: "APPROVE" });
+    // The sequence: verdict posted from inside `approver #1`, gate dispatched; the lane job and its mark job have not finished.
+    w.prs.get(1)!.extra = [job("approver select", "completed", "success"), job("approver #1", "in_progress", null), job("approver mark", "queued", null)];
+    await tick(w, { prNumber: 1 });
+    expect(current(w, 1, "success")).toBe(false); // without the list: CI reads as pending
+    await tick(w, { prNumber: 1, lanes: LANES });
+    expect(current(w, 1, "success")).toBe(true);
+  });
+
+  it("a cancelled, failed or timed-out lane job from a superseded run does not pin the rollup at failing", async () => {
+    for (const conclusion of ["cancelled", "failure", "timed_out"]) {
+      const w = new World();
+      w.add({ number: 1, reviewed: true, verdict: "APPROVE" });
+      w.prs.get(1)!.extra = [job("approver #1", "completed", conclusion), job("approver select", "completed", conclusion)];
+      await tick(w, { prNumber: 1 });
+      expect(current(w, 1, "success")).toBe(false);
+      await tick(w, { prNumber: 1, lanes: LANES });
+      expect(current(w, 1, "success")).toBe(true);
+    }
+  });
+
+  it("the lane's successful jobs are not CI having passed: a head with no other check stays held by require_ci", async () => {
+    const w = new World();
+    w.add({ number: 1, reviewed: true, verdict: "APPROVE", ci: "none" });
+    w.prs.get(1)!.extra = [job("approver select", "completed", "success"), job("approver #1", "completed", "success"), job("approver mark", "completed", "success")];
+    // Without the list those three read as "CI passing"…
+    await tick(w, { prNumber: 1 });
+    expect(current(w, 1, "success")).toBe(true);
+    // …with it the head has no CI at all, which require_ci does not accept.
+    const held = new World();
+    held.add({ number: 1, reviewed: true, verdict: "APPROVE", ci: "none" });
+    held.prs.get(1)!.extra = w.prs.get(1)!.extra;
+    await tick(held, { prNumber: 1, lanes: LANES });
+    expect(current(held, 1, "success")).toBe(false);
+  });
+
+  it("real CI still counts, and so does a check of a lane's name that another app wrote", async () => {
+    const w = new World();
+    w.add({ number: 1, reviewed: true, verdict: "APPROVE", ci: "in_progress" });
+    await tick(w, { prNumber: 1, lanes: LANES });
+    expect(current(w, 1, "success")).toBe(false);
+    const other = new World();
+    other.add({ number: 1, reviewed: true, verdict: "APPROVE" });
+    other.prs.get(1)!.extra = [job("approver #1", "completed", "failure", "some-ci-app")];
+    await tick(other, { prNumber: 1, lanes: LANES });
+    expect(current(other, 1, "success")).toBe(false);
   });
 });
 

@@ -171,6 +171,15 @@ verdict among them), a label, a review request, a new commit, ready for review â
 run a scheduled pass for what has no usable event: CI finishing, a thread resolved,
 fork and Dependabot PRs.
 
+**The harness's own lane jobs are not CI** (`lane-checks`). A verdict sweep that a
+`pull_request` event starts runs its jobs as check runs on the PR's head. The compiler
+passes their names (`<node> select`, `rules`, `carry`, `mark`, `explain`, and the prefix
+`<node> #*` for the lane's per-PR job), and the gate leaves such runs out of the CI rollup
+and the required-checks test in every state â€” in progress (the lane wakes the gate from
+inside its own job), cancelled or failed (a superseded run stays on the head), and
+successful (they are not CI having passed: a head with no other check stays "unknown").
+Only runs the `github-actions` app wrote are left out.
+
 CI finishing has one supported event, for workflows GitHub Actions runs: with
 `recheck_on="CI, Lint"` on the gate node, the workflow also starts on `workflow_run`
 (`completed`) of those workflows, and evaluates the run's pull request

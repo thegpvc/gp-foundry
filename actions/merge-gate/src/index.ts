@@ -75,6 +75,8 @@ interface PolicyFile extends MergePolicy, VerdictTrustPolicy {
    */
   verdictChecks?: string[];
   verdictApp?: string;
+  /** From the `lane-checks` input: the harness's own lane jobs on a head, which are not CI (see withoutLaneRuns). */
+  laneChecks?: string[];
   /** From the `rereview-label` input: the label that asks for a fresh review and verdict. */
   rereviewLabel?: string;
   /** From the `verdicts` input (not the policy file): the words the default markers are built from. */
@@ -192,6 +194,35 @@ export function classifyGateRun(
 /** Sync form, for a caller that cannot look a run up: a candidate counts as own (the name rule). */
 export function isOwnGateRun(c: Parameters<typeof classifyGateRun>[0], self: GateRun | undefined): boolean {
   return classifyGateRun(c, self) !== "not";
+}
+
+/**
+ * Drop the harness's own lane jobs from a head's check runs (`lane-checks`).
+ *
+ * A sweep that a pull_request event starts runs its jobs — select, rules, carry,
+ * the lane's `<node> #<pr>`, mark, explain — as check runs on the PR's head.
+ * They are the pipeline deciding the PR, not the PR's CI, in every state:
+ *   - in progress or queued, the lane has just posted its verdict and woken the
+ *     gate from inside its own job: counted, the gate would read "CI pending" and
+ *     the PR would wait for the cron;
+ *   - cancelled (a newer push superseded the run), failed or timed out, the run
+ *     stays on the head and would pin the rollup at failing even after a later
+ *     sweep decided the head;
+ *   - successful, they would turn a head with no CI at all from "unknown" (held
+ *     by require_ci) into "passing".
+ * An entry is an exact job name, or a prefix ending in `*` (the lane's matrix
+ * jobs). Only GitHub Actions check runs qualify: a job is always written by the
+ * `github-actions` app, so another app's check of the same name is left in.
+ */
+export function withoutLaneRuns<T extends { name?: string | null; app?: { slug?: string | null } | null }>(runs: T[], laneChecks: string[] | undefined): T[] {
+  if (!laneChecks?.length) return runs;
+  const exact = new Set(laneChecks.filter((n) => !n.endsWith("*")));
+  const prefixes = laneChecks.filter((n) => n.endsWith("*")).map((n) => n.slice(0, -1));
+  return runs.filter((c) => {
+    if (c.app?.slug !== CHECK_APP) return true;
+    const name = c.name ?? "";
+    return !(exact.has(name) || prefixes.some((p) => name.startsWith(p)));
+  });
 }
 
 /** Workflow file per workflow run id, for the life of this action run. */
@@ -512,6 +543,9 @@ export async function gatherFacts(
   // earlier run of the gate cancelled by a newer event would otherwise read as
   // failing CI. Dropped before anything else reads the list (see isOwnGateRun).
   checkRunsRaw = await withoutGateRuns(checkRunsRaw, self, self?.actionsOctokit ?? checksOctokit, owner, repo);
+  // Nor are the jobs of a verdict sweep an event started (`lane-checks`): they sit
+  // on the PR's head while the lane decides it, and after.
+  checkRunsRaw = withoutLaneRuns(checkRunsRaw, policy.laneChecks);
   // Superseded attempts are history: judge only the newest attempt of each check, in
   // both the rollup and the requiredChecks gate below.
   checkRunsRaw = latestAttemptPerCheck(checkRunsRaw);
@@ -1527,6 +1561,8 @@ export async function run(): Promise<void> {
       policy.verdictChecks = verdictChecksInput.split(/\n/).map((s) => s.trim()).filter(Boolean);
       policy.verdictApp = verdictAppInput;
     }
+    const laneChecksInput = core.getInput("lane-checks");
+    if (laneChecksInput.trim()) policy.laneChecks = laneChecksInput.split(/\n/).filter((s) => s.trim());
     const rereviewInput = core.getInput("rereview-label").trim();
     if (rereviewInput) policy.rereviewLabel = rereviewInput;
     const verdictsInput = core.getInput("verdicts").trim();

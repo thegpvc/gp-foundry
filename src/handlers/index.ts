@@ -37,6 +37,8 @@ import {
   optInLabelOf,
   parseEvaluateCheckName,
   preJobId,
+  sweepStartEventsOf,
+  sweepOwnJobNames,
   gatePrExpr,
   laneFeedJobId,
   skipOf,
@@ -780,7 +782,15 @@ export function cronPeriodSeconds(cron: string): number {
 /** quiet_verdicts= anywhere in the graph: the checks the gate reads as verdicts. Off: nothing. */
 function verdictCheckInputs(ctx: EmitContext): Record<string, string> {
   const v = verdictChecksOf(ctx.nodes ?? [], ctx.config);
-  return v ? { "verdict-checks": v.checks.join("\n"), "verdict-app": v.app } : {};
+  // The jobs of every sweep an event starts sit on the PR's head as check runs:
+  // they are the pipeline, not the PR's CI, and the gate leaves them out.
+  const lanes = (ctx.nodes ?? [])
+    .filter((n) => sweepStartEventsOf(n, (ctx.edges ?? []).filter((e) => e.to === n.id)).length > 0)
+    .flatMap((n) => [...sweepOwnJobNames(n), `${sweepJobNamePrefix(n)}*`]);
+  return {
+    ...(v ? { "verdict-checks": v.checks.join("\n"), "verdict-app": v.app } : {}),
+    ...(lanes.length ? { "lane-checks": lanes.join("\n") } : {}),
+  };
 }
 
 function emitSingleGate(ctx: EmitContext, merge: MergeSetting, requiredChecks: string[]): WorkflowJobFragment {

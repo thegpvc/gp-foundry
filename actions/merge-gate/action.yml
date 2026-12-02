@@ -173,6 +173,17 @@ inputs:
       verdict checks count.
     required: false
     default: ""
+  lane-checks:
+    description: >
+      Newline-separated job names of the harness's own lanes whose check runs on
+      a head are not CI: an exact name, or a prefix ending in `*`. The compiler
+      writes it for every verdict sweep a pull_request event starts (its select,
+      rules, carry, mark and explain jobs, and `<node> #*` for the lane's own).
+      Such a run is left out of the CI rollup and the required-checks test in
+      every state — in progress, cancelled, failed or successful — but only when
+      the `github-actions` app wrote it. Empty: off.
+    required: false
+    default: ""
   verdict-scan:
     description: >
       With `merge` and `verdict-checks`, on the scheduled pass: "true" also lists

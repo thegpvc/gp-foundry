@@ -191,6 +191,7 @@ export function assemble(
     actionRef,
     nodeById: (id: string) => byId.get(id),
     nodes: ir.nodes,
+    edges: ir.edges,
     specDir,
     specFile: (ir.sourcePath ?? "harness.dot").split(/[\\/]/).pop() || "harness.dot",
     roleTools: extra.roleTools,
