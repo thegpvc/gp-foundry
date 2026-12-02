@@ -231,6 +231,10 @@ jobs:
           sparse-checkout: |-
             /*
             !/*/
+            /.claude/*
+            !/.claude/*/
+            /.github/*
+            !/.github/*/
             /.github/agent-setup/
             /.github/agents/
             /.claude/skills/

@@ -14,6 +14,7 @@ import { parseDot } from "../src/parser/parse.js";
 import { loadConfig } from "../src/config/load.js";
 import { compile } from "../src/index.js";
 import { validate } from "../src/validate/validate.js";
+import { conePatterns } from "../src/handlers/steps.js";
 import { DEFAULT_VERDICT_WORDS } from "../src/shared/verdicts.js";
 import { resolveReviewMd } from "../src/shared/review-md.js";
 import { reviewMdSection, REVIEW_MD_PREAMBLE } from "../actions/agent-context/src/review-md.js";
@@ -47,10 +48,50 @@ describe("REVIEW.md in a pr-review lane: compile", () => {
     // may include, and a REVIEW.md at any depth.
     const checkout = s.find((x) => x.name === "Checkout harness files (base ref)");
     expect(checkout.with.ref).toBe("${{ github.event.pull_request.base.ref }}");
-    expect(checkout.with["sparse-checkout"].split("\n")).toEqual(["/*", "!/*/", "/.github/agent-setup/", "/agents/", "/.claude/skills/", "**/REVIEW.md"]);
+    expect(checkout.with["sparse-checkout"].split("\n")).toEqual(["/*", "!/*/", "/.claude/*", "!/.claude/*/", "/.github/*", "!/.github/*/", "/.github/agent-setup/", "/agents/", "/.claude/skills/", "**/REVIEW.md"]);
     expect(checkout.with["sparse-checkout-cone-mode"]).toBe(false);
     // The first-install copy from the PR head never takes them.
     expect(s.find((x) => x.name.startsWith("Use this PR's harness files")).env.DIRS).not.toContain(".claude");
+  });
+
+  it("the pattern checkout holds what the cone checkout held (the spec file with it), plus every REVIEW.md", () => {
+    // Real git: a missing spec file makes the next step take the PR's own harness files.
+    const root = mkdtempSync(join(tmpdir(), "gpf-sparse-"));
+    const git = (cwd: string, ...args: string[]) => {
+      const r = spawnSync("git", ["-c", "user.email=t@example.test", "-c", "user.name=t", "-c", "protocol.file.allow=always", ...args], { cwd, encoding: "utf8" });
+      if (r.status !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr}`);
+      return r.stdout;
+    };
+    try {
+      const src = join(root, "src");
+      const tracked = [
+        "REVIEW.md", "style.md", ".github/harness.dot", ".github/CODEOWNERS", ".github/agent-setup/action.yml",
+        ".github/agents/roles/reviewer.md", ".github/agents/policy/merge.yaml", ".github/workflows/ci.yml",
+        ".claude/settings.json", ".claude/skills/sql/SKILL.md", ".claude/commands/x.md",
+        "services/billing/REVIEW.md", "services/billing/src/charge.ts", "docs/guide.md",
+      ];
+      for (const f of tracked) {
+        mkdirSync(dirname(join(src, f)), { recursive: true });
+        writeFileSync(join(src, f), f);
+      }
+      git(src, "init", "-q");
+      git(src, "add", "-A");
+      git(src, "commit", "-qm", "init");
+      const dirs = [".github/agent-setup", ".github/agents", ".claude/skills"];
+      const files = (name: string, set: string[]) => {
+        git(root, "clone", "-q", "--no-checkout", src, name);
+        git(join(root, name), "sparse-checkout", "set", ...set);
+        git(join(root, name), "checkout", "-q");
+        return tracked.filter((f) => spawnSync("test", ["-f", join(root, name, f)]).status === 0);
+      };
+      const cone = files("cone", ["--cone", ...dirs]);
+      const patterns = files("patterns", ["--no-cone", ...conePatterns(dirs), "**/REVIEW.md"]);
+      expect(cone).toContain(".github/harness.dot");
+      expect(patterns).toEqual(tracked.filter((f) => cone.includes(f) || f.endsWith("/REVIEW.md")));
+      expect(patterns).not.toContain("services/billing/src/charge.ts");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("review_md=false leaves REVIEW.md out entirely", () => {

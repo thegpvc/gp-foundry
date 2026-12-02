@@ -101,6 +101,20 @@ export function readsReviewMd(ctx: Pick<EmitContext, "node" | "harnessRoot">): b
 }
 
 /**
+ * What a cone-mode sparse checkout of these directories holds, as non-cone
+ * patterns (later ones win): the files at the root, the files directly in every
+ * directory above a listed one, and each listed directory whole.
+ */
+export function conePatterns(dirs: readonly string[]): string[] {
+  const parents = new Set<string>();
+  for (const d of dirs) {
+    const parts = d.split("/");
+    for (let i = 1; i < parts.length; i++) parents.add(parts.slice(0, i).join("/"));
+  }
+  return ["/*", "!/*/", ...[...parents].sort().flatMap((p) => [`/${p}/*`, `!/${p}/*/`]), ...dirs.map((d) => `/${d}/`)];
+}
+
+/**
  * The second checkout: the base ref's harness directories, sparse and shallow,
  * into HARNESS_DIR. Returns the steps plus the EmitContext every later step
  * builder must use — its specDir / actionRef / harnessRoot point at the copy.
@@ -123,11 +137,14 @@ export function harnessCheckout(ctx: EmitContext, baseRef: string): { ctx: EmitC
   const sparse = all.filter((d) => !all.some((o) => o !== d && d.startsWith(`${o}/`)));
   // A review lane reads the repo's REVIEW.md files (readsReviewMd): the root one,
   // the root files and skills it may include, and one in any subdirectory. Cone
-  // mode cannot name a file at any depth, so this checkout spells the same set as
-  // patterns: root files, the directories above, then every REVIEW.md. Checked out
-  // only — the first-install copy below never takes them from the PR.
+  // mode cannot name a file at any depth, so this checkout spells out, as
+  // patterns, exactly what cone mode gave — the listed directories whole, and the
+  // files directly in each directory above them, the spec file among those: the
+  // step below takes a missing spec for "no harness yet" and falls back to the
+  // PR's own files — then every REVIEW.md. Checked out only: that fallback copy
+  // never takes them from the PR.
   const reviewMd = readsReviewMd({ ...ctx, harnessRoot: HARNESS_DIR });
-  const checkedOut = reviewMd ? ["/*", "!/*/", ...[...sparse, ".claude/skills"].map((d) => `/${d}/`), "**/REVIEW.md"] : sparse;
+  const checkedOut = reviewMd ? [...conePatterns([...sparse, ".claude/skills"]), "**/REVIEW.md"] : sparse;
 
   const steps: StepSpec[] = [
     {
