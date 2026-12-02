@@ -27,6 +27,11 @@ import {
   isRedundantScheduleEdge,
   edgeEvents,
   SWEEP_START_EVENTS,
+  sweepStartEventsOf,
+  parseWaitFor,
+  sweptCheckName,
+  sweepFailedCheckName,
+  sweepIdleCheckName,
   quietVerdictsRaw,
   dispatchRaw,
   mergeSettingOf,
@@ -699,6 +704,21 @@ export function validate(ir: Harness, deps: ValidateDeps = {}): Diagnostic[] {
         });
       }
     }
+    if (
+      n.attrs.wait_for === undefined &&
+      !diamondMembers.has(n.id) &&
+      sweepStartEventsOf(n, ir.edges.filter((e) => e.to === n.id)).length
+    ) {
+      // Not an error: the scheduled sweep still decides the head. But the run the
+      // event starts will rarely decide anything, which is not what the edge suggests.
+      diags.push({
+        level: "warning",
+        code: "node.sweep-start-waits-for-ci",
+        message: `'${n.id}' is started by pull_request events but has no wait_for=: a sweep selects a head only once every check run on it has concluded, so the run a push starts usually finds CI still running and decides nothing — the verdict then waits for the schedule`,
+        where: { node: n.id, line: n.line },
+        hint: `name the checks the verdict depends on, e.g. wait_for="review-bot?300" — the event's run then waits for just those and leaves the rest of CI to the gate`,
+      });
+    }
     if (n.attrs.post !== undefined) {
       if (n.attrs.post !== "review") {
         diags.push({
@@ -888,6 +908,57 @@ export function validate(ir: Harness, deps: ValidateDeps = {}): Diagnostic[] {
           message: `requires_review= on '${n.id}' is not supported here — it narrows the heads a select="sweep" lane picks`,
           where: { node: n.id, line: n.line },
         });
+      }
+    }
+    if (n.attrs.wait_for !== undefined) {
+      const at = { node: n.id, line: n.line };
+      let specs: ReturnType<typeof parseWaitFor> = [];
+      let parsed = false;
+      try {
+        specs = parseWaitFor(n);
+        parsed = true;
+      } catch (e) {
+        diags.push({
+          level: "error",
+          code: "node.bad-wait-for",
+          message: (e as Error).message,
+          where: at,
+          hint: `comma-separated check-run names, each with an optional ?<seconds> grace to appear — e.g. wait_for="review-bot, lint / eslint?300"`,
+        });
+      }
+      if (parsed && (!isSweep(n) || diamondMembers.has(n.id))) {
+        // An error, not an "ignored" warning: the lane would wait for all of CI
+        // (or for nothing) where its author said which checks it waits for.
+        diags.push({
+          level: "error",
+          code: "node.wait-for-unsupported",
+          message: `wait_for= on '${n.id}' is not supported here — it names the checks a select="sweep" lane waits for before it selects a head`,
+          where: at,
+          hint: `on an event-driven lane, gates="<check>" waits for a check inside the lane's job`,
+        });
+      } else if (parsed) {
+        // A check that itself waits on this lane's verdict can never report first.
+        const own = new Map<string, string>([
+          [sweptCheckName(n), "the sweep's own record of a head it has decided"],
+          [sweepFailedCheckName(n), "the sweep's own record of a failed run"],
+          [sweepIdleCheckName(n), "the sweep's own record of a run without a verdict"],
+        ]);
+        if (n.attrs.quiet_verdicts !== undefined) own.set(verdictCheckName(n), "the check this lane delivers its own verdict as");
+        for (const g of ir.nodes) {
+          if (g.type !== "merge-gate" || !publishesCheck(g)) continue;
+          own.set(String(g.attrs.check_name ?? `gp-foundry/approval (${g.id})`).trim(), `the check the gate '${g.id}' publishes, which waits for this lane's verdict`);
+        }
+        for (const s of specs) {
+          const why = own.get(s.name);
+          if (!why) continue;
+          diags.push({
+            level: "error",
+            code: "node.wait-for-own-check",
+            message: `wait_for= on '${n.id}' names '${s.name}', ${why} — the lane would wait on a check that waits on it`,
+            where: at,
+            hint: "name the checks the verdict depends on (a review bot's, a linter's), not the harness's own",
+          });
+        }
       }
     }
     if (n.attrs.explain_on !== undefined) {

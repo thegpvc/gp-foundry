@@ -25,7 +25,7 @@ export const KNOWN_NODE_ATTRS: ReadonlySet<string> = new Set([
   "permissions", "on_complete_label", "cancel_in_progress", "checkout",
   "title", "harness_ref", "persist_credentials", "repo_guides", "runs_on", "opt_in_label",
   "mode", "merge", "check_name", "requires_review", "post", "post_marker", "quiet_verdicts", "verdict_check", "no_changes_comment", "comment_target", "dispatch",
-  "hold_on_review_requests", "explain_on", "bot_schedule", "merge_bots",
+  "hold_on_review_requests", "explain_on", "bot_schedule", "merge_bots", "wait_for",
 ]);
 
 /** Every attribute an edge may carry. */
@@ -594,6 +594,70 @@ export function sweepStartEventsOf(node: HarnessNode, inEdges: HarnessEdge[]): s
   }
   if (out.length && !out.includes("ready_for_review")) out.push("ready_for_review");
   return out;
+}
+
+// ── wait_for= (#66) ──────────────────────────────────────────────────────────
+
+/** One check a sweep waits for before it selects a head. */
+export interface WaitForSpec {
+  /** The check-run's name. */
+  name: string;
+  /** Seconds, from the PR's last change, after which a check that never appeared is not waited for. */
+  graceSeconds: number;
+}
+
+/** The appear-grace of a wait_for= entry with no `?N`: wait-for-checks' own default, as for gates=. */
+export const WAIT_FOR_DEFAULT_GRACE = 90;
+
+/** How long a run for ONE PR waits, in its select job, for the named checks to conclude. */
+export const WAIT_FOR_SECONDS = 900;
+
+/**
+ * `wait_for="review-bot, lint / eslint?300"` on a sweep: the checks the verdict
+ * depends on. A head is ready once each has reported — its newest run on the
+ * head is completed — instead of once every check run on the head has; the rest
+ * of CI is left to the gate. An entry is a check-run name (never a workflow
+ * file: a sweep reads check runs), with gates=' `?N`: the seconds a check may
+ * take to APPEAR before the sweep stops waiting for it, counted from the PR's
+ * last change (default 90, as for gates=). Throws on a malformed value.
+ */
+export function parseWaitFor(node: HarnessNode): WaitForSpec[] {
+  const raw = node.attrs.wait_for;
+  if (raw === undefined) return [];
+  const where = `node '${node.id}': wait_for=`;
+  if (typeof raw !== "string" || !raw.trim()) throw new Error(`${where} must be a non-empty string of check-run names like "review-bot, lint?300"`);
+  const out: WaitForSpec[] = [];
+  for (const entry of raw.split(",").map((s) => s.trim()).filter(Boolean)) {
+    const [rawName, ...options] = entry.split("?");
+    const name = rawName!.trim();
+    if (!name) throw new Error(`${where} entry '${entry}' names no check`);
+    // One line of printable text: it is compared against check-run names in a script's env.
+    if (/[\u0000-\u001f\u007f]/.test(name)) throw new Error(`${where} entry '${entry}' is not a single-line check-run name`);
+    if (/\.ya?ml$/i.test(name)) {
+      throw new Error(`${where} entry '${name}' is a workflow file — a sweep waits on check runs; name the check (the job's name) instead`);
+    }
+    if (options.length > 1 || (options.length === 1 && !/^[1-9]\d*$/.test(options[0]!.trim()))) {
+      throw new Error(`${where} entry '${entry}' has a bad suffix — expected '?<seconds>' (a whole number >= 1), e.g. "${name}?300"`);
+    }
+    if (out.some((o) => o.name === name)) throw new Error(`${where} names '${name}' twice`);
+    out.push({ name, graceSeconds: options.length ? Number(options[0]!.trim()) : WAIT_FOR_DEFAULT_GRACE });
+  }
+  if (!out.length) throw new Error(`${where} has no entries`);
+  return out;
+}
+
+/**
+ * parseWaitFor for emitters, on a sweep only. A malformed value is validate()'s
+ * to report and compiles to no wait_for: the sweep then waits for every check,
+ * which is the stricter rule.
+ */
+export function waitForOf(node: HarnessNode): WaitForSpec[] {
+  if (!isSweep(node)) return [];
+  try {
+    return parseWaitFor(node);
+  } catch {
+    return [];
+  }
 }
 
 /**

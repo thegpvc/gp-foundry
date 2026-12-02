@@ -39,6 +39,8 @@ import {
   dispatchedSweepsOf,
   sweepStartEventsOf,
   sweepOwnJobNames,
+  waitForOf,
+  WAIT_FOR_SECONDS,
   explainGateOf,
   dispatchRaw,
   botAppSlug,
@@ -594,6 +596,8 @@ function emitSweepSelect(ctx: EmitContext): WorkflowJobFragment {
   const runs = byEvent
     ? `[.check_runs[] | select((.name // "") as $n | (((env.OWN_JOBS // "") | split("\\n") | index($n)) or ($n | startswith(env.JOB_PREFIX))) | not)]`
     : `.check_runs`;
+  // wait_for= (#66): the named checks decide readiness, not every check on the head.
+  const waitFor = waitForOf(node);
   const listing: string[] = hybrid
     ? [
         `# The candidates were listed and scoped by the step above: the rollout rule`,
@@ -650,10 +654,17 @@ function emitSweepSelect(ctx: EmitContext): WorkflowJobFragment {
     ...(sweepHoldsOnReviewRequests(node)
       ? [`#   reviews in  no review is still being waited on (no pending review request)`]
       : []),
-    `#   checks in   every check-run on the head is completed (the gate's own result`,
-    `#               aside: it waits on this lane's verdict), no commit status`,
-    `#               pending — and at least one check-run exists, unless the PR has`,
-    `#               been quiet for $SETTLE_SECONDS s (a repo with no CI still gets swept)`,
+    ...(waitFor.length
+      ? [
+          `#   checks in   each check named by wait_for= has reported on the head, or has`,
+          `#               not appeared within its grace; the rest of CI is the gate's`,
+        ]
+      : [
+          `#   checks in   every check-run on the head is completed (the gate's own result`,
+          `#               aside: it waits on this lane's verdict), no commit status`,
+          `#               pending — and at least one check-run exists, unless the PR has`,
+          `#               been quiet for $SETTLE_SECONDS s (a repo with no CI still gets swept)`,
+        ]),
     `#   undecided   no verdict review on this exact head yet, and no earlier`,
     `#               sweep has marked it delivered (the swept check)`,
     ...(sweepRequiresReview(node)
@@ -723,6 +734,40 @@ function emitSweepSelect(ctx: EmitContext): WorkflowJobFragment {
     ...(sweepHoldsOnReviewRequests(node)
       ? [`  if [ "$REQUESTED" != "0" ]; then ${w("Waiting: $REQUESTED review request(s) outstanding")}echo "#$NUM: $REQUESTED review request(s) outstanding"; continue; fi`]
       : []),
+    ...(waitFor.length
+      ? [
+          `  # wait_for: the head is ready once each named check has reported — its newest`,
+          `  # run on the head is completed — or has not appeared within its grace (seconds`,
+          `  # since the PR last changed). Whatever else CI is doing is the gate's to wait`,
+          `  # for. A run for one PR waits here, up to $WAIT_SECONDS s, so the verdict`,
+          `  # follows the check; a scheduled sweep moves on to the next head.`,
+          `  while :; do`,
+          `    NAMED=$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/check-runs?per_page=100" --paginate --jq '`,
+          `      .check_runs[] | select((.name // "") as $n | env.WAIT_FOR | split("\\n") | any(.[]; sub("^[0-9]+ "; "") == $n))`,
+          `      | [.status, .name] | @tsv') || { echo "#$NUM: could not read check-runs"; continue 2; }`,
+          `    PENDING=$(NAMED="$NAMED" awk -v age="$((QUIET + SECONDS))" '`,
+          `      BEGIN {`,
+          `        n = split(ENVIRON["NAMED"], rows, "\\n")`,
+          `        for (i = 1; i <= n; i++) {`,
+          `          t = index(rows[i], "\\t"); if (!t) continue`,
+          `          name = substr(rows[i], t + 1); seen[name] = 1`,
+          `          if (substr(rows[i], 1, t - 1) != "completed") running[name] = 1`,
+          `        }`,
+          `      }`,
+          `      {`,
+          `        grace = $1; name = substr($0, length($1) + 2)`,
+          `        if (name in running) { print name " is still running"; exit }`,
+          `        if (!(name in seen) && age < grace + 0) { print name " has not reported yet"; exit }`,
+          `      }' <<< "$WAIT_FOR")`,
+          `    [ -n "$PENDING" ] || break`,
+          `    if [ -z "\${ONLY_PR:-}" ] || [ "$SECONDS" -ge "$WAIT_SECONDS" ]; then`,
+          `      ${w("Waiting: $PENDING")}echo "#$NUM: $PENDING"`,
+          `      continue 2`,
+          `    fi`,
+          `    sleep "$WAIT_POLL_SECONDS"`,
+          `  done`,
+        ]
+      : []),
     `  # One read of the head's check-runs answers four questions: how many exist,`,
     `  # how many are still running, has the lane already run here, how often has it failed.`,
     `  # filter=all: the default (latest) keeps only the newest run per check name, which`,
@@ -753,12 +798,17 @@ function emitSweepSelect(ctx: EmitContext): WorkflowJobFragment {
           `    | awk '{t+=$1; r+=$2; s+=$3; f+=$4; i+=$5} END {print t+0, r+0, s+0, f+0, i+0}') || { echo "#$NUM: could not read check-runs"; continue; }`,
           `  read -r TOTAL RUNNING SWEPT FAILURES IDLE <<< "$CHECKS"`,
         ]),
-    `  if [ "$RUNNING" != "0" ]; then ${w(WAITING_ON_CI)}echo "#$NUM: $RUNNING check-run(s) still running"; continue; fi`,
-    `  if [ "$TOTAL" = "0" ] && [ "$QUIET" -lt "$SETTLE_SECONDS" ]; then`,
-    ...(explain ? [`    ${w("Waiting: CI has not started on this head")}`] : []),
-    `    echo "#$NUM: no check-run on $SHA yet and the PR changed \${QUIET}s ago — waiting for CI to register"`,
-    `    continue`,
-    `  fi`,
+    // wait_for=: the named checks were waited for above; the rest of CI is not this lane's.
+    ...(waitFor.length
+      ? []
+      : [
+          `  if [ "$RUNNING" != "0" ]; then ${w(WAITING_ON_CI)}echo "#$NUM: $RUNNING check-run(s) still running"; continue; fi`,
+          `  if [ "$TOTAL" = "0" ] && [ "$QUIET" -lt "$SETTLE_SECONDS" ]; then`,
+          ...(explain ? [`    ${w("Waiting: CI has not started on this head")}`] : []),
+          `    echo "#$NUM: no check-run on $SHA yet and the PR changed \${QUIET}s ago — waiting for CI to register"`,
+          `    continue`,
+          `  fi`,
+        ]),
     `  # The lane's own record that it ran here and delivered a verdict (the mark`,
     `  # job publishes it only then). Normally redundant with the verdict test below;`,
     `  # it still holds if the verdict review's body is later edited.`,
@@ -767,9 +817,13 @@ function emitSweepSelect(ctx: EmitContext): WorkflowJobFragment {
     `  if [ "$FAILURES" -ge "$MAX_FAILURES" ]; then ${w(`Waiting: ${node.id} gave up after $FAILURES failed runs — push to retry`)}echo "#$NUM: gave up on $SHA after $FAILURES failed runs"; continue; fi`,
     `  # …nor is one that keeps succeeding without ever leaving a verdict.`,
     `  if [ "$IDLE" -ge "$MAX_IDLE" ]; then ${w(`Waiting: ${node.id} gave up after $IDLE runs without a verdict — push to retry`)}echo "#$NUM: gave up on $SHA after $IDLE runs that posted no verdict"; continue; fi`,
-    `  STATUS=$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/status" --jq '`,
-    `    if .total_count == 0 then "none" else .state end') || { echo "#$NUM: could not read commit status"; continue; }`,
-    `  if [ "$STATUS" = "pending" ]; then ${w("Waiting: a commit status is pending")}echo "#$NUM: a commit status is pending"; continue; fi`,
+    ...(waitFor.length
+      ? []
+      : [
+          `  STATUS=$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/status" --jq '`,
+          `    if .total_count == 0 then "none" else .state end') || { echo "#$NUM: could not read commit status"; continue; }`,
+          `  if [ "$STATUS" = "pending" ]; then ${w("Waiting: a commit status is pending")}echo "#$NUM: a commit status is pending"; continue; fi`,
+        ]),
     `  REVIEWS=$(SHA="$SHA" gh api "repos/$GITHUB_REPOSITORY/pulls/$NUM/reviews?per_page=100" --paginate --jq '`,
     ...SELECT_REVIEWS_JQ.map((l) => `    ${l}`),
     `  ' | awk '{d+=$1; r+=$2} END {print d+0, r+0}') || { echo "#$NUM: could not read reviews"; continue; }`,
@@ -795,7 +849,8 @@ function emitSweepSelect(ctx: EmitContext): WorkflowJobFragment {
     displayName: `${node.id} select`,
     // actions: read — a dispatched sweep reads which heads its other runs are deciding.
     permissions: { contents: "read", "pull-requests": "read", checks: "read", statuses: "read", ...(only ? { actions: "read" as const } : {}) },
-    timeoutMinutes: 10,
+    // wait_for=: a run for one PR may wait in this job for the named checks.
+    timeoutMinutes: waitFor.length && only ? 10 + Math.ceil(WAIT_FOR_SECONDS / 60) : 10,
     outputs: {
       prs: "${{ steps.select.outputs.prs }}",
       count: "${{ steps.select.outputs.count }}",
@@ -825,6 +880,14 @@ function emitSweepSelect(ctx: EmitContext): WorkflowJobFragment {
           MAX_FAILURES: String(SWEEP_MAX_FAILURES),
           SETTLE_SECONDS: String(SWEEP_SETTLE_SECONDS),
           ...(gateChecks.length ? { GATE_CHECKS: gateChecks.join("\n") } : {}),
+          ...(waitFor.length
+            ? {
+                // One "<grace seconds> <check name>" per line.
+                WAIT_FOR: waitFor.map((c) => `${c.graceSeconds} ${c.name}`).join("\n"),
+                WAIT_SECONDS: String(WAIT_FOR_SECONDS),
+                WAIT_POLL_SECONDS: "15",
+              }
+            : {}),
           ...(only
             ? {
                 ONLY_PR: onlyPr,
