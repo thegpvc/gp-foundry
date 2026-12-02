@@ -186,7 +186,7 @@ function emitAnalyst(ctxIn: EmitContext): WorkflowJobFragment {
   const fromMatrix = sweep || botPass;
   const skipGuard = !sweep && hasSkipGuard(node, ctx.config);
   // A sweep's heads come from its select job, or (rule_verdicts=) from the rules job after it.
-  const pre = botPass ? botPassJobIds(node).select : sweep ? laneFeedJobId(node, ctx.nodes ?? []) : preJobId(node);
+  const pre = botPass ? botPassJobIds(node).select : sweep ? laneFeedJobId(node, ctx.nodes ?? [], ctx.config) : preJobId(node);
   const prNumber = fromMatrix ? "${{ matrix.pr.number }}" : PR_NUMBER;
   const prHeadSha = fromMatrix ? "${{ matrix.pr.sha }}" : PR_HEAD_SHA;
   // Which PRs may be a bot's own (rollout.bot_authors): their matrix entries say so.

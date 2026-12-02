@@ -6,6 +6,7 @@
  * workflow and the tests run the same text.
  */
 import type { EmitContext, StepSpec } from "../ir/types.js";
+import { carriesVerdicts, VERDICT_DIFF_MARKER_PREFIX, VERDICT_DIFF_EXTERNAL_ID_SEP } from "./attrs.js";
 import { IS_VERDICT_JQ, POSTED_MARKER_PREFIX, dispatchTargetsOf, isSweep, postsReview, quietNudgedGatesOf, quietVerdictsOf, rereviewLabelOf, parsePostMarker, DEFAULT_POST_MARKER, verdictLinesOf } from "./attrs.js";
 import { runStep, tokenExpr } from "./steps.js";
 import { LABEL_EVENTS_JQ } from "../shared/rereview.js";
@@ -146,6 +147,7 @@ if [ "$EXISTING" != "0" ]; then
   exit 0
 fi
 
+__CARRY_STAMP__
 PAYLOAD=$(mktemp)
 jq -c --arg sha "$HEAD_SHA" --arg head "$MARKER" \\
   '{commit_id: $sha, event, body: ($head + "\\n\\n" + .body), comments}' <<< "$REVIEW" > "$PAYLOAD"
@@ -272,7 +274,7 @@ if jq -e '__IS_QUIET_JQ__' <<< "$REVIEW" > /dev/null; then
 fi
 if [ -n "$QUIET_OK" ]; then
   QUIET=$(mktemp)
-  jq -c --arg name "$VERDICT_CHECK" --arg sha "$HEAD_SHA" --arg ext "gp-foundry:verdict:$NODE:$HEAD_SHA" '
+  jq -c --arg name "$VERDICT_CHECK" --arg sha "$HEAD_SHA" --arg ext "gp-foundry:verdict:$NODE:$HEAD_SHA__CARRY_EXT__" '
     (.body | gsub("<!--[\\\\s\\\\S]*?-->"; "") | split("\\n") | map(sub("\\\\s+$"; ""))) as $l
     | ([$l | to_entries[] | select(.value | test("\\\\S")) | .key] | last) as $i
     | ($l[$i] | gsub("^\\\\s+|\\\\s+$"; "")) as $v
@@ -327,6 +329,26 @@ dispatch_to() {
 export function postDispatchTargets(ctx: EmitContext): { targets: string[]; quietGates: string[] }["targets"] {
   return postDispatch(ctx).all;
 }
+/**
+ * carry_verdicts= (#66 F): the verdict records the hash of the diff it was given
+ * on, so a later head with the same diff can carry it. The hash comes from the
+ * carry job (trusted code, from the API), never from the agent; anything that
+ * is not 64 hex digits is recorded as "none". The marker is ALWAYS appended, and
+ * last: a body an agent wrote can then never supply the marker a reader takes.
+ */
+const CARRY_STAMP = `# carry_verdicts: record the diff this verdict was given on (see the carry job).
+case "\${DIFF_HASH:-}" in *[!0-9a-f]*|"") DIFF_HASH="" ;; esac
+if [ "\${#DIFF_HASH}" != "64" ]; then DIFF_HASH=""; fi
+DIFF_EXT="\${DIFF_HASH:+$DIFF_EXT_SEP$DIFF_HASH}"
+POSTED="$POSTED"$'\\n'"$DIFF_PREFIX$NODE:\${DIFF_HASH:-none} -->"
+`;
+
+/** What a delivered verdict wakes: the dispatch= targets, and (a quiet one only) the gates it nudges. */
+export function postDispatchParts(ctx: EmitContext): { targets: string[]; quietGates: string[] } {
+  const d = postDispatch(ctx);
+  return { targets: d.targets, quietGates: d.quietGates };
+}
+
 /** The dispatch= targets alone, as `<file> <pr|->` lines: what any posted review of this lane wakes. */
 export function postedDispatchTargets(ctx: EmitContext): string[] {
   return postDispatch(ctx).targets;
@@ -349,6 +371,7 @@ export function postReviewStep(
   const quiet = opts.verdictLane ? quietVerdictsOf(ctx.node, ctx.config) : undefined;
   const dispatch = postDispatch(ctx);
   const dispatching = dispatch.all.length > 0;
+  const carry = opts.verdictLane && carriesVerdicts(ctx.node, ctx.config);
   let marker = DEFAULT_POST_MARKER;
   try {
     marker = parsePostMarker(ctx.node);
@@ -379,6 +402,8 @@ export function postReviewStep(
             ...(resolveAuth(ctx.config).mode === "app" ? { MINTED_APP: "${{ steps.app-token.outputs.app-slug }}" } : {}),
           }
         : {}),
+      // carry_verdicts=: the hash of the diff this head was selected with, computed by the carry job.
+      ...(carry ? { DIFF_HASH: "${{ matrix.pr.diff_hash }}", DIFF_PREFIX: VERDICT_DIFF_MARKER_PREFIX, DIFF_EXT_SEP: VERDICT_DIFF_EXTERNAL_ID_SEP } : {}),
       ...(dispatch.targets.length ? { DISPATCH_TARGETS: dispatch.targets.join("\n") } : {}),
       ...(dispatch.quietGates.length ? { QUIET_GATES: dispatch.quietGates.join("\n") } : {}),
       ...(dispatching ? { DISPATCH_TOKEN: "${{ github.token }}", BASE_BRANCH: ctx.config.repo.base_branch } : {}),
@@ -386,6 +411,9 @@ export function postReviewStep(
     // Off, the quiet blocks vanish with their lines: the script is byte-identical.
     run: SCRIPT.replace("__QUIET_EXISTING__\n", () => (quiet ? QUIET_EXISTING : ""))
       .replace("__QUIET_POST__\n", () => (quiet ? QUIET_POST : ""))
+      // Off, the stamp vanishes with its line: the script is byte-identical.
+      .replace("__CARRY_STAMP__\n", () => (carry ? CARRY_STAMP : ""))
+      .replace("__CARRY_EXT__", () => (carry ? "$DIFF_EXT" : ""))
       .replace("__DISPATCH_FN__\n", () => (dispatching ? DISPATCH_FN : ""))
       .replace(/^[ \t]*__QUIET_DISPATCH__\n/m, (line) =>
         dispatching

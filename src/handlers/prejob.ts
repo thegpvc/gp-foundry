@@ -57,6 +57,7 @@ import {
 import { appTokenStep, runStep, tokenExpr } from "./steps.js";
 import { MARK_APP } from "../shared/candidates.js";
 import { emitSweepRules } from "./rule-verdicts.js";
+import { emitSweepCarry } from "./carry-verdicts.js";
 import { resolveAuth } from "../auth/auth.js";
 
 const PR_NUMBER = "${{ github.event.pull_request.number }}";
@@ -100,8 +101,10 @@ export function emitPreJob(ctx: EmitContext): WorkflowJobFragment | null {
  */
 export function emitMidJobs(ctx: EmitContext): WorkflowJobFragment[] {
   if (!isSweep(ctx.node)) return [];
+  // Rules first: a head the policy hands to a person is not one to carry a verdict to.
   const rules = emitSweepRules(ctx);
-  return rules ? [rules] : [];
+  const carry = emitSweepCarry(ctx);
+  return [...(rules ? [rules] : []), ...(carry ? [carry] : [])];
 }
 
 export function emitPostJobs(ctx: EmitContext): WorkflowJobFragment[] {
@@ -947,7 +950,7 @@ function emitSweepMark(ctx: EmitContext): WorkflowJobFragment {
     displayName: `${node.id} mark`,
     stepName: "Mark the heads this sweep covered",
     // rule_verdicts=: the heads the lane ran on are those its rules job left.
-    select: laneFeedJobId(node, ctx.nodes ?? []),
+    select: laneFeedJobId(node, ctx.nodes ?? [], ctx.config),
     lane: node.id,
     // Reads the reviews: the lane's post-condition is the bot's verdict on the head.
     permissions: { checks: "write", actions: "read", "pull-requests": "read" },

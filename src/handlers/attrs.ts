@@ -25,7 +25,7 @@ export const KNOWN_NODE_ATTRS: ReadonlySet<string> = new Set([
   "permissions", "on_complete_label", "cancel_in_progress", "checkout",
   "title", "harness_ref", "persist_credentials", "repo_guides", "runs_on", "opt_in_label",
   "mode", "merge", "check_name", "requires_review", "post", "post_marker", "quiet_verdicts", "verdict_check", "no_changes_comment", "comment_target", "dispatch",
-  "hold_on_review_requests", "explain_on", "bot_schedule", "merge_bots", "wait_for", "rule_verdicts", "recheck_on",
+  "hold_on_review_requests", "explain_on", "bot_schedule", "merge_bots", "wait_for", "rule_verdicts", "recheck_on", "carry_verdicts",
 ]);
 
 /** Every attribute an edge may carry. */
@@ -771,12 +771,55 @@ export function rulesJobId(node: HarnessNode): string {
   return `${node.id}_rules`;
 }
 
+// ── carry_verdicts= (#66 F) ──────────────────────────────────────────────────
+
 /**
- * The job a sweep lane's matrix comes from (and its mark job reads): the rules
- * job when rule_verdicts= is on — it hands on the heads no rule decided — else
- * the select job.
+ * `carry_verdicts=true` on a verdict lane (a sweep with post="review"): when a
+ * push leaves the PR's own diff unchanged — a rebase, a merge from the base
+ * branch — a `<node>_carry` job restates the lane's previous verdict on the new
+ * head and the agent is not run there. Each verdict the lane posts records the
+ * hash of the diff it was given on; only a hash and a verdict written by the
+ * harness's own identity count. Needs identity.bot_login (validate() errors
+ * without it, and it then compiles to off).
+ *
+ * The sweep's counterpart of an event lane's skip="unchanged-diff", which
+ * carries a review; this one carries the decision.
  */
-export function laneFeedJobId(node: HarnessNode, nodes: HarnessNode[]): string {
+export function carriesVerdicts(node: HarnessNode, cfg: FoundryConfig): boolean {
+  return node.attrs.carry_verdicts === true && isSweep(node) && postsReview(node) && !!cfg.identity?.bot_login;
+}
+
+/** The job that carries a lane's verdicts across an unchanged diff: after the rules job, before the lane. */
+export function carryJobId(node: HarnessNode): string {
+  return `${node.id}_carry`;
+}
+
+/**
+ * `<!-- gp-foundry:verdict-diff:` — the prefix of the marker a verdict review
+ * ends with under carry_verdicts=, completed as `<node>:<diff hash> -->` (or
+ * `<node>:none -->` when the hash could not be computed). Always the LAST such
+ * marker in the body is the harness's: it is appended after everything an agent wrote.
+ */
+export const VERDICT_DIFF_MARKER_PREFIX = "<!-- gp-foundry:verdict-diff:";
+
+/** `<!-- gp-foundry:carried:` — on a carried verdict review, completed as `<node>:<the commit it was carried from> -->`. */
+export const CARRIED_MARKER_PREFIX = "<!-- gp-foundry:carried:";
+
+/** In a quiet verdict check's external_id (`gp-foundry:verdict:<node>:<sha>:diff:<hash>`): what precedes the diff hash. */
+export const VERDICT_DIFF_EXTERNAL_ID_SEP = ":diff:";
+
+/** The job the carry job takes its heads from: the rules job when rule_verdicts= is on (rules run first), else the select job. */
+export function carryInputJobId(node: HarnessNode, nodes: HarnessNode[]): string {
+  return ruleVerdictsOf(node, nodes) ? rulesJobId(node) : preJobId(node);
+}
+
+/**
+ * The job a sweep lane's matrix comes from (and its mark job reads): the last
+ * of the jobs that may decide a head without the agent — the carry job
+ * (carry_verdicts=), else the rules job (rule_verdicts=) — else the select job.
+ */
+export function laneFeedJobId(node: HarnessNode, nodes: HarnessNode[], cfg?: FoundryConfig): string {
+  if (cfg && carriesVerdicts(node, cfg)) return carryJobId(node);
   return ruleVerdictsOf(node, nodes) ? rulesJobId(node) : preJobId(node);
 }
 
@@ -789,7 +832,7 @@ export const RULE_VERDICT_MARKER_PREFIX = "<!-- gp-foundry:rule-verdict:";
  * the PR's head like CI does, and are not CI.
  */
 export function sweepOwnJobNames(node: HarnessNode): string[] {
-  return [`${node.id} select`, `${node.id} rules`, `${node.id} mark`, `${node.id} explain`];
+  return [`${node.id} select`, `${node.id} rules`, `${node.id} carry`, `${node.id} mark`, `${node.id} explain`];
 }
 
 // ── dispatch= ────────────────────────────────────────────────────────────────

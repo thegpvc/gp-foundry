@@ -646,7 +646,7 @@ export function validate(ir: Harness, deps: ValidateDeps = {}): Diagnostic[] {
             where: { node: n.id, line: n.line },
             hint: isEvaluateGate(n)
               ? "keep draft, bot-author and label:<key>"
-              : "a sweep already skips a head it has run on; keep draft, bot-author and label:<key>",
+              : "a sweep already skips a head it has run on; keep draft, bot-author and label:<key> — to restate a verdict across an unchanged diff, set carry_verdicts=true",
           });
         }
       } else if (!eventDrivenPrLane) {
@@ -993,6 +993,29 @@ export function validate(ir: Harness, deps: ValidateDeps = {}): Diagnostic[] {
           code: "node.recheck-on-self",
           message: `recheck_on= on '${n.id}' names the gate's own workflow ('${own}') — every run of the gate would start another`,
           where: at,
+        });
+      }
+    }
+    if (n.attrs.carry_verdicts !== undefined) {
+      const at = { node: n.id, line: n.line };
+      if (typeof n.attrs.carry_verdicts !== "boolean") {
+        diags.push({ level: "error", code: "node.bad-carry-verdicts", message: `carry_verdicts= on '${n.id}' must be true or false, got ${JSON.stringify(n.attrs.carry_verdicts)}`, where: at });
+      } else if (!(postsReview(n) && isSweep(n)) || diamondMembers.has(n.id)) {
+        diags.push({
+          level: "error",
+          code: "node.carry-verdicts-unsupported",
+          message: `carry_verdicts= on '${n.id}' needs a verdict lane: a pr-review sweep (select="sweep") with post="review" — the carried verdict is posted for the lane by a workflow step`,
+          where: at,
+          hint: `on an event-driven review lane, skip="unchanged-diff" carries the review across an unchanged diff`,
+        });
+      } else if (n.attrs.carry_verdicts === true && !ir.config.identity?.bot_login) {
+        // Without a login to hold the earlier verdict to, anyone's review could supply one.
+        diags.push({
+          level: "error",
+          code: "node.carry-verdicts-needs-bot-login",
+          message: `carry_verdicts= on '${n.id}' carries only a verdict the harness's own identity wrote, but identity.bot_login is unset`,
+          where: at,
+          hint: "set identity.bot_login in foundry.config.yaml to the login that posts the verdicts",
         });
       }
     }
