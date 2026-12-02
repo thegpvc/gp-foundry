@@ -630,12 +630,16 @@ export function wire(ir: Harness): WiringPlan {
         // recheck_on= (#66): a named workflow's run completing for a PR evaluates
         // that PR. A run with no PR (a fork's, a scheduled one) does nothing; the
         // scheduled pass covers those.
-        nw.guard = `${nw.guard} || (github.event_name == 'workflow_run' && ${WORKFLOW_RUN_PR} != null)`;
+        nw.guard = `${nw.guard} || (github.event_name == 'workflow_run' && ${WORKFLOW_RUN_PR})`;
       }
       if (prGates.has(node.id) || recheck.length) {
         const pr = `(${gatePrExpr(node, prGates.has(node.id))})`;
+        // A workflow_run with no PR does nothing (its job is skipped). In the
+        // scheduled pass's group it would replace a pass waiting there, so it
+        // gets a throwaway group of its own, as an unadmitted label event does.
+        const noop = recheck.length ? ` || github.event_name == 'workflow_run' && format('${node.id}-noop-{0}', github.run_id)` : "";
         nw.concurrency = {
-          group: `\${{ ${pr} && format('${node.id}-pr-{0}', ${pr}) || '${node.id}' }}`,
+          group: `\${{ ${pr} && format('${node.id}-pr-{0}', ${pr})${noop} || '${node.id}' }}`,
           "cancel-in-progress": `\${{ ${pr} && true || false }}`,
         };
       } else {

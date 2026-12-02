@@ -25,7 +25,7 @@ function harness(d: string): Harness {
 const text = (d: string, name = "gate") => compile(harness(d)).files.find((f) => f.path.endsWith(`/${name}.yml`))!.contents;
 const wf = (d: string): any => yaml.load(text(d));
 const errors = (d: string) => validate(harness(d)).filter((x) => x.level === "error").map((x) => x.code);
-const WF_PR = "github.event.workflow_run.pull_requests[0].number";
+const WF_PR = "(github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow_run.pull_requests[0].number)";
 const ON = 'recheck_on="CI, Lint / all"';
 
 describe("the compiled gate", () => {
@@ -39,7 +39,8 @@ describe("the compiled gate", () => {
 
   it("evaluates the PR the completed run belongs to", () => {
     const step = wf(dot(ON)).jobs.gate.steps.find((s: any) => String(s.uses).includes("merge-gate"));
-    expect(step.with["pr-number"]).toBe(`\${{ github.event.pull_request.number || ${WF_PR} }}`);
+    // (The workflow_run term is false when it does not apply: the trailing '' keeps the input empty then.)
+    expect(step.with["pr-number"]).toBe(`\${{ github.event.pull_request.number || ${WF_PR} || '' }}`);
     // A gate that also takes a PR by dispatch keeps that, last.
     const nudged = wf(dot(ON, 'quiet_verdicts="APPROVE"')).jobs.gate.steps.find((s: any) => String(s.uses).includes("merge-gate"));
     expect(nudged.with["pr-number"]).toBe(`\${{ github.event.pull_request.number || ${WF_PR} || inputs.pr }}`);
@@ -48,13 +49,15 @@ describe("the compiled gate", () => {
   it("a run with no PR (a fork's, a scheduled one) does nothing; every other run is admitted as before", () => {
     const off = wf(dot()).jobs.gate.if as string;
     const on = wf(dot(ON)).jobs.gate.if as string;
-    expect(on).toBe(`${off} || (github.event_name == 'workflow_run' && ${WF_PR} != null)`);
+    // Only from a run of this repository's own branch is a PR number taken at all.
+    expect(on).toBe(`${off} || (github.event_name == 'workflow_run' && ${WF_PR})`);
   });
 
   it("the run takes that PR's slot, newest wins, like any event on the PR", () => {
-    const pr = `(github.event.pull_request.number || ${WF_PR})`;
+    const pr = `(github.event.pull_request.number || ${WF_PR} || '')`;
     expect(wf(dot(ON)).concurrency).toEqual({
-      group: `\${{ ${pr} && format('gate-pr-{0}', ${pr}) || 'gate' }}`,
+      // A workflow_run with no PR never takes the scheduled pass's slot ('gate'), where it would replace a waiting pass.
+      group: `\${{ ${pr} && format('gate-pr-{0}', ${pr}) || github.event_name == 'workflow_run' && format('gate-noop-{0}', github.run_id) || 'gate' }}`,
       "cancel-in-progress": `\${{ ${pr} && true || false }}`,
     });
   });

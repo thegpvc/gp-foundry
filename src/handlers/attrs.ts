@@ -598,8 +598,14 @@ export function sweepStartEventsOf(node: HarnessNode, inEdges: HarnessEdge[]): s
 
 // ── recheck_on= (#66) ────────────────────────────────────────────────────────
 
-/** The PR a completed workflow run belongs to, in a `workflow_run` event (null for a fork's run, a scheduled one). */
-export const WORKFLOW_RUN_PR = "github.event.workflow_run.pull_requests[0].number";
+/**
+ * The PR a completed workflow run belongs to, in a `workflow_run` event: its
+ * first associated pull request, taken only from a run of this repository's own
+ * branch (a fork's run names no PR of ours to trust). Falsy otherwise — a fork's
+ * run, a scheduled or push run, any other event.
+ */
+export const WORKFLOW_RUN_PR =
+  "(github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow_run.pull_requests[0].number)";
 
 /**
  * `recheck_on="CI, Lint"` on a single gate: workflow NAMES (their `name:`, as
@@ -641,7 +647,9 @@ export function recheckOnOf(node: HarnessNode): string[] {
  * that takes one by dispatch) the `pr` input. Empty on the scheduled pass.
  */
 export function gatePrExpr(node: HarnessNode, takesDispatchPr: boolean): string {
-  return ["github.event.pull_request.number", ...(recheckOnOf(node).length ? [WORKFLOW_RUN_PR] : []), ...(takesDispatchPr ? ["inputs.pr"] : [])].join(" || ");
+  const recheck = recheckOnOf(node).length > 0;
+  // The workflow_run term is `false` when it does not apply; a last `''` keeps that from being the value.
+  return ["github.event.pull_request.number", ...(recheck ? [WORKFLOW_RUN_PR] : []), ...(takesDispatchPr ? ["inputs.pr"] : recheck ? ["''"] : [])].join(" || ");
 }
 
 // ── wait_for= (#66) ──────────────────────────────────────────────────────────
