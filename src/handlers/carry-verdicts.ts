@@ -53,7 +53,7 @@ import {
 } from "./attrs.js";
 import { DISPATCH_FN, postDispatchParts } from "./post-review.js";
 import { appTokenStep, resolveFile, runStep, tokenExpr } from "./steps.js";
-import { policyCheckoutStep } from "./rule-verdicts.js";
+import { harnessProbe, policyCheckoutStep } from "./rule-verdicts.js";
 
 /** GitHub's compare diff covers at most this many files; at or past it the diff is not trusted to be whole. */
 export const CARRY_MAX_FILES = 300;
@@ -122,11 +122,15 @@ export function emitSweepCarry(ctx: EmitContext): WorkflowJobFragment | undefine
   const steps: StepSpec[] = [];
   const app = appTokenStep(ctx, { "pull-requests": "write", ...(quiet ? { checks: "write" as const } : {}) });
   if (app) steps.push(app);
+  // Vendored, before the harness is on the base branch: nothing is carried (see harnessProbe).
+  const probe = policyPath ? harnessProbe(ctx, policyPath, "no verdict is carried") : { env: {}, bail: () => [] as string[] };
   if (policyPath) {
     steps.push(policyCheckoutStep(ctx, policyPath));
+    if (probe.step) steps.push(probe.step);
     steps.push({
       uses: ctx.actionRef("merge-gate"),
       id: "rejections",
+      ...(probe.ready ? { if: probe.ready } : {}),
       name: "When was each pull request last rejected, by the gate's own rule?",
       with: {
         mode: "latest-rejections",
@@ -148,6 +152,7 @@ export function emitSweepCarry(ctx: EmitContext): WorkflowJobFragment | undefine
         POST_TOKEN: tokenExpr(ctx),
         PRS: `\${{ needs.${input}.outputs.prs }}`,
         ...(policyPath ? { REJECTIONS: "${{ steps.rejections.outputs.rejections }}" } : {}),
+        ...probe.env,
         NODE: node.id,
         BOT_LOGIN: ctx.config.identity?.bot_login ?? "",
         VERDICT_LINES: verdictLinesOf(ctx.config),
@@ -175,6 +180,7 @@ export function emitSweepCarry(ctx: EmitContext): WorkflowJobFragment | undefine
         `# carry_verdicts: a head whose diff is the one this lane's latest verdict was`,
         `# given on gets that verdict restated, and no agent run. Everything else, and`,
         `# every doubt, goes to the agent — with the hash its verdict will record.`,
+        ...("step" in probe && probe.step ? probe.bail("PRS") : []),
         `PRS="\${PRS:-[]}"`,
         `OUT='[]'`,
         `ERR=$(mktemp)`,

@@ -51,6 +51,54 @@ export function policyCheckoutStep(ctx: EmitContext, policyPath: string): StepSp
   };
 }
 
+/**
+ * Vendored mode, before the harness is on the base branch — the PR that
+ * installs it. The checkout above then holds no `.github/actions/merge-gate`
+ * (and no policy), and a `uses: ./.github/actions/merge-gate` step would fail
+ * the job and with it skip the lane. So a probe step looks first, and the
+ * action step runs only when both are there. When they are not, the job decides
+ * nothing and succeeds, and every selected head goes on to the lane's agent —
+ * what a missing policy already means in pinned mode. It never falls back to the
+ * PR's copy of the action or the policy: nothing but the base branch is checked out.
+ *
+ * Pinned mode needs none of it (the action is not a local path, and reports a
+ * missing policy itself): `step` and `ready` are then undefined and `bail` empty.
+ */
+export function harnessProbe(
+  ctx: EmitContext,
+  policyPath: string,
+  what: string,
+): { step?: StepSpec; ready?: string; env: Record<string, string>; bail: (passThrough: string) => string[] } {
+  if (ctx.config.runtime?.mode !== "vendored") return { env: {}, bail: () => [] };
+  return {
+    step: runStep({
+      id: "harness",
+      name: "Is the harness on the base branch yet?",
+      env: { POLICY: policyPath },
+      run: [
+        `# Only what the checkout above took from the BASE branch is looked at.`,
+        `if [ -f .github/actions/merge-gate/action.yml ] && [ -f "$POLICY" ]; then`,
+        `  echo "ready=true" >> "$GITHUB_OUTPUT"`,
+        `else`,
+        `  echo "::notice::the base branch has no vendored merge-gate action or no merge policy ($POLICY) yet — ${what}. This only happens while the harness itself is being installed."`,
+        `  echo "ready=false" >> "$GITHUB_OUTPUT"`,
+        `fi`,
+      ].join("\n"),
+    }),
+    ready: "${{ steps.harness.outputs.ready == 'true' }}",
+    env: { HARNESS_READY: "${{ steps.harness.outputs.ready }}" },
+    bail: (passThrough) => [
+      `# The harness is not on the base branch yet (see the step above): decide nothing,`,
+      `# and hand the lane every head that was selected.`,
+      `if [ "\${HARNESS_READY:-}" != "true" ]; then`,
+      `  ALL="\${${passThrough}:-[]}"`,
+      `  { echo "prs=$ALL"; echo "count=$(jq 'length' <<< "$ALL")"; } >> "$GITHUB_OUTPUT"`,
+      `  exit 0`,
+      `fi`,
+    ],
+  };
+}
+
 export function emitSweepRules(ctx: EmitContext): WorkflowJobFragment | undefined {
   const node = ctx.node;
   const rv = ruleVerdictsOf(node, ctx.nodes ?? []);
@@ -76,9 +124,12 @@ export function emitSweepRules(ctx: EmitContext): WorkflowJobFragment | undefine
   const app = appTokenStep(ctx, { "pull-requests": "write" });
   if (app) steps.push(app);
   steps.push(policyCheckoutStep(ctx, policyPath));
+  const probe = harnessProbe(ctx, policyPath, "no verdict is decided by rule");
+  if (probe.step) steps.push(probe.step);
   steps.push({
     uses: ctx.actionRef("merge-gate"),
     id: "rules",
+    ...(probe.ready ? { if: probe.ready } : {}),
     name: "Which heads does the merge policy already decide?",
     with: {
       mode: "rule-verdicts",
@@ -97,6 +148,7 @@ export function emitSweepRules(ctx: EmitContext): WorkflowJobFragment | undefine
         GH_TOKEN: tokenExpr(ctx),
         DECIDED: "${{ steps.rules.outputs.rule-decided }}",
         REMAINING: "${{ steps.rules.outputs.rule-remaining }}",
+        ...(probe.step ? { ...probe.env, SELECTED: `\${{ needs.${select}.outputs.prs }}` } : {}),
         NODE: node.id,
         BOT_LOGIN: ctx.config.identity?.bot_login ?? "",
         POST_MARKER: marker,
@@ -111,6 +163,7 @@ export function emitSweepRules(ctx: EmitContext): WorkflowJobFragment | undefine
         `# (the step above read the base branch's policy). Post the lane's escalation`,
         `# there, with the rule as the reason; the agent runs only on the rest. The`,
         `# text is built from the policy's own words and counts, never from the PR's.`,
+        ...probe.bail("SELECTED"),
         `DECIDED="\${DECIDED:-[]}"`,
         `OUT="\${REMAINING:-[]}"`,
         `ERR=$(mktemp)`,
