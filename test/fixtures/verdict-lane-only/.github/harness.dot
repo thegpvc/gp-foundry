@@ -1,0 +1,12 @@
+// A verdict lane with no reviewer lane (#66): the approver is started by PR
+// events as well as its cron, waits only for the review bot's check, posts the
+// merge policy's own escalations without its agent, carries a verdict across an
+// unchanged diff, and delivers APPROVE as a check run. The single gate is asked
+// again when CI finishes.
+digraph verdict_lane_only {
+  start    [type=start]
+  approver [type=pr-review, role="agents/roles/approver.md", context="pr-review", select="sweep", schedule="*/15 * * * *", post="review", wait_for="review-bot@review-app?300", rule_verdicts="protected-path, too-large", carry_verdicts=true, quiet_verdicts="APPROVE", explain_on="gate"]
+  gate     [type=merge-gate, policy="agents/policy/merge.yaml", schedule="*/10 * * * *", merge="off", recheck_on="CI"]
+  start    -> approver [on="pull_request.opened, pull_request.synchronize"]
+  approver -> gate     [when="verdict=approve"]
+}
