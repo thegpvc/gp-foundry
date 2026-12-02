@@ -122,7 +122,8 @@ takes an issue from triage to merge, plus the lanes that keep the factory health
 
 A repo with a root `REVIEW.md` (the review instructions Claude Code Review reads) needs
 nothing more: every review lane takes it as its repo-specific review guidance, read from
-the PR's base branch so a PR cannot rewrite the rules it is reviewed under. Set
+the PR's base branch so a PR cannot rewrite the rules it is reviewed under. A `REVIEW.md`
+in a subdirectory adds its rules when the PR changes files under that directory. Set
 `review_md=false` on a lane to leave it out.
 
 Roles are generic; a consumer repo supplies its stack (label strings, build/test commands,

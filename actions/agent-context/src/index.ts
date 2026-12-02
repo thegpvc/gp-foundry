@@ -118,11 +118,15 @@ async function run(): Promise<void> {
     const outPath = join(runnerTemp, "agent-context.txt");
     writeFileSync(outPath, formatted);
     core.setOutput("context-file", outPath);
-    // review-md-dir (review_md=true): the base ref's REVIEW.md as a prompt section.
-    // No output when there is nothing to append, so run-agent adds nothing.
+    // review-md-dir: the base ref's REVIEW.md, and the REVIEW.md of each subdirectory
+    // this PR changes a file under, as a prompt section. A rename counts under both
+    // names. No output when there is nothing to append, so run-agent adds nothing.
     const reviewMdDir = core.getInput("review-md-dir");
     if (reviewMdDir) {
-      const { section, warnings } = reviewMdSection(reviewMdDir);
+      const { section, warnings } = reviewMdSection(
+        reviewMdDir,
+        (data.files ?? []).flatMap((f) => (f.previous_filename ? [f.filename, f.previous_filename] : [f.filename])),
+      );
       for (const warning of warnings) core.warning(`agent-context: ${warning}`);
       if (section) {
         const reviewPath = join(runnerTemp, "agent-review-md.txt");

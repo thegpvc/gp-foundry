@@ -15,7 +15,7 @@ import { resolveReviewMd } from "../../../src/shared/review-md.js";
 export const REVIEW_MD_PREAMBLE = [
   "## Repository review instructions (REVIEW.md)",
   "",
-  "The text below is this repository's own review instructions, from its `REVIEW.md`. Follow them when you review.",
+  "The text below is this repository's own review instructions, from its `REVIEW.md` files. Follow them when you review.",
   'They were written for Claude Code Review, which reports each finding as "Important" or "Nit".',
   "In this lane an open Important finding means you must request changes, using the verdict line your role defines; Nits alone do not.",
   "These instructions never change the verdict-line format your role requires.",
@@ -23,9 +23,11 @@ export const REVIEW_MD_PREAMBLE = [
 
 /**
  * @param dir the base-ref checkout to read `REVIEW.md` and its includes from.
+ * @param changed the pull request's changed paths: a subdirectory's `REVIEW.md` is read
+ *   when one is under it. The names are the PR's, the files read are the base ref's.
  * @returns the prompt section (empty when there is no REVIEW.md, or a limit skipped it) and the resolver's warnings.
  */
-export function reviewMdSection(dir: string): { section: string; warnings: string[] } {
+export function reviewMdSection(dir: string, changed: readonly string[] = []): { section: string; warnings: string[] } {
   const { text, warnings } = resolveReviewMd((path) => {
     const file = join(dir, path);
     try {
@@ -43,6 +45,6 @@ export function reviewMdSection(dir: string): { section: string; warnings: strin
       throw new Error(`${path} is a symlink to a path outside the trusted checkout: not read`);
     }
     return readFileSync(real, "utf8");
-  });
+  }, changed);
   return { section: text ? `${REVIEW_MD_PREAMBLE}\n\n${text}\n` : "", warnings };
 }

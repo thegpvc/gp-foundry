@@ -121,13 +121,13 @@ export function harnessCheckout(ctx: EmitContext, baseRef: string): { ctx: EmitC
   // Cone mode takes directories; drop any that sit inside another on the list.
   const all = [...dirs].sort();
   const sparse = all.filter((d) => !all.some((o) => o !== d && d.startsWith(`${o}/`)));
-  // A review lane reads the repo's REVIEW.md (readsReviewMd). The file and its
-  // sibling includes are root files, already in a cone-mode checkout; the skills it
-  // may include are not. Checked out only — the first-install copy below never
-  // takes them from the PR. Cone mode is what puts the root files there, so it is
-  // stated rather than left to the action's default.
+  // A review lane reads the repo's REVIEW.md files (readsReviewMd): the root one,
+  // the root files and skills it may include, and one in any subdirectory. Cone
+  // mode cannot name a file at any depth, so this checkout spells the same set as
+  // patterns: root files, the directories above, then every REVIEW.md. Checked out
+  // only — the first-install copy below never takes them from the PR.
   const reviewMd = readsReviewMd({ ...ctx, harnessRoot: HARNESS_DIR });
-  const checkedOut = reviewMd ? [...sparse, ".claude/skills"] : sparse;
+  const checkedOut = reviewMd ? ["/*", "!/*/", ...[...sparse, ".claude/skills"].map((d) => `/${d}/`), "**/REVIEW.md"] : sparse;
 
   const steps: StepSpec[] = [
     {
@@ -138,7 +138,7 @@ export function harnessCheckout(ctx: EmitContext, baseRef: string): { ctx: EmitC
         path: HARNESS_DIR,
         "fetch-depth": 1,
         "sparse-checkout": checkedOut.join("\n"),
-        ...(reviewMd ? { "sparse-checkout-cone-mode": true } : {}),
+        ...(reviewMd ? { "sparse-checkout-cone-mode": false } : {}),
         token: tokenExpr(ctx),
         // Read once and never fetched from again: no credential is left behind.
         "persist-credentials": false,
