@@ -24,15 +24,34 @@ import { DEFAULT_POST_MARKER, POSTED_MARKER_PREFIX, RULE_VERDICT_MARKER_PREFIX, 
 import { DISPATCH_FN, postedDispatchTargets } from "./post-review.js";
 import { appTokenStep, resolveFile, runStep, tokenExpr } from "./steps.js";
 
+/**
+ * The merge policy (and, vendored, the merge-gate action), checked out from the
+ * BASE branch — on every trigger, never the PR's copy. Shared by the rules job
+ * and the carry job, which ask the same action about the same policy.
+ */
+export function policyCheckoutStep(ctx: EmitContext, policyPath: string): StepSpec {
+  const vendored = ctx.config.runtime?.mode === "vendored";
+  // Cone mode takes directories; a file at the repo root is always checked out.
+  const dirs = [policyPath.includes("/") ? policyPath.slice(0, policyPath.lastIndexOf("/")) : "", vendored ? ".github/actions/merge-gate" : ""].filter(Boolean);
+  return {
+    uses: "actions/checkout@v5",
+    name: "Checkout the merge policy (base branch)",
+    with: {
+      ref: ctx.config.repo.base_branch,
+      ...(dirs.length ? { "sparse-checkout": dirs.join("\n") } : {}),
+      "fetch-depth": 1,
+      token: "${{ github.token }}",
+      "persist-credentials": false,
+    },
+  };
+}
+
 export function emitSweepRules(ctx: EmitContext): WorkflowJobFragment | undefined {
   const node = ctx.node;
   const rv = ruleVerdictsOf(node, ctx.nodes ?? []);
   if (!rv) return undefined;
   const select = preJobId(node);
   const policyPath = resolveFile(ctx, rv.policy);
-  const vendored = ctx.config.runtime?.mode === "vendored";
-  // Cone mode takes directories; a file at the repo root is always checked out.
-  const dirs = [policyPath.includes("/") ? policyPath.slice(0, policyPath.lastIndexOf("/")) : "", vendored ? ".github/actions/merge-gate" : ""].filter(Boolean);
   let escalate: string;
   try {
     escalate = parseVerdictWords(ctx.config.verdicts).escalate;
@@ -51,17 +70,7 @@ export function emitSweepRules(ctx: EmitContext): WorkflowJobFragment | undefine
   const steps: StepSpec[] = [];
   const app = appTokenStep(ctx, { "pull-requests": "write" });
   if (app) steps.push(app);
-  steps.push({
-    uses: "actions/checkout@v5",
-    name: "Checkout the merge policy (base branch)",
-    with: {
-      ref: ctx.config.repo.base_branch,
-      ...(dirs.length ? { "sparse-checkout": dirs.join("\n") } : {}),
-      "fetch-depth": 1,
-      token: "${{ github.token }}",
-      "persist-credentials": false,
-    },
-  });
+  steps.push(policyCheckoutStep(ctx, policyPath));
   steps.push({
     uses: ctx.actionRef("merge-gate"),
     id: "rules",

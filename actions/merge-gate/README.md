@@ -433,6 +433,20 @@ escalate, rule-decided or not — the check passes and a person merges.
 
 `token` needs only `pull-requests: read`.
 
+## The newest rejection (`mode: latest-rejections`)
+
+Also not a gate run. A lane with `carry_verdicts=true` restates its earlier verdict on a
+new head whose diff is unchanged; an approval restated that way would be newer than any
+rejection made in between, and the gate takes the latest verdict. So before it carries an
+approval, the lane's job calls this action with the heads it selected (`prs`) and the
+gate's policy, checked out from the base branch. The `rejections` output maps each PR to
+the time of the newest rejection this policy counts — the same events the gate builds
+(`collectVerdictEvents`), the same markers (`rejection_body_regex` included), the same
+trust filter, PR comments only with `allow_comment_approvals` — or `""` for none. A policy
+file that is missing or does not parse, a pattern that does not compile, or a PR that
+cannot be read gives `"unreadable"`, and the lane then carries no approval. It reads only;
+`token` needs `pull-requests: read`.
+
 ## Verdict markers
 
 Review bodies are matched as a reader sees them: HTML comments removed (the
@@ -478,7 +492,7 @@ one identity. A rejection counts from anyone, including the author.
 | `clean-rebase`| no       | Override the rebase check with `"true"`/`"false"`; inferred from mergeable state otherwise. |
 | `checks-token` | no      | Token for reading (and, in evaluate mode, writing) check runs; pass GITHUB_TOKEN. |
 | `verdicts`    | no       | The verdict words, approve / request changes / escalate (default `APPROVE,REQUEST_CHANGES,ESCALATE`). |
-| `mode`        | no       | `merge` (default when `merge` is unset), `evaluate` (publish a check run per head, never merge) or `rule-verdicts` (report which selected heads the policy already decides; not a gate run). Not together with `merge`. |
+| `mode`        | no       | `merge` (default when `merge` is unset), `evaluate` (publish a check run per head, never merge), `rule-verdicts` (report which selected heads the policy already decides) or `latest-rejections` (report each PR's newest counted rejection); the last two are not gate runs. Not together with `merge`. |
 | `rules`, `prs` | rule-verdicts | Mode `rule-verdicts`: the clauses that may decide (`protected-path`, `too-large`) and the select job's JSON list of heads. See above. |
 | `check-name`  | evaluate | The check run evaluate mode publishes. |
 | `authors`, `opt-in-label`, `skip-labels`, `skip-bot-authors` | no | Evaluate-mode PR selection (comma-separated logins / labels; `"true"`). |

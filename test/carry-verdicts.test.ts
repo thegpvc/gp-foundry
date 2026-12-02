@@ -60,9 +60,19 @@ describe("the compiled workflow", () => {
 
   it("the job checks nothing out, runs no agent, reads with its own token and writes with the lane's", () => {
     const job = wf(dot({ approver: ON })).jobs.approver_carry;
-    expect(job.steps.map((s: any) => s.name)).toEqual(["Mint app token", "Carry verdicts across an unchanged diff"]);
-    expect(JSON.stringify(job)).not.toContain("actions/checkout");
+    expect(job.steps.map((s: any) => s.name)).toEqual([
+      "Mint app token",
+      "Checkout the merge policy (base branch)",
+      "When was each pull request last rejected, by the gate's own rule?",
+      "Carry verdicts across an unchanged diff",
+    ]);
+    // The only checkout is the merge policy, from the base branch; nothing of the PR's.
+    const checkouts = job.steps.filter((s: any) => String(s.uses ?? "").startsWith("actions/checkout"));
+    expect(checkouts).toHaveLength(1);
+    expect(checkouts[0].with).toEqual({ ref: "main", "sparse-checkout": "agents/policy", "fetch-depth": 1, token: "${{ github.token }}", "persist-credentials": false });
     expect(JSON.stringify(job)).not.toContain("run-agent");
+    expect(JSON.stringify(job)).not.toContain("CLAUDE_CODE_OAUTH_TOKEN");
+    expect(JSON.stringify(job)).not.toContain("agent-setup");
     expect(job.permissions).toEqual({ contents: "read", "pull-requests": "read" });
     const step = job.steps.find((s: any) => s.id === "carry");
     expect(step.env).toMatchObject({ GH_TOKEN: "${{ github.token }}", POST_TOKEN: "${{ steps.app-token.outputs.token }}", BOT_LOGIN: BOT, NODE: "approver" });
@@ -176,7 +186,14 @@ const world = (o: { pr?: unknown; diff?: string | null; reviews?: unknown[]; com
   ...(o.diff === null ? {} : { [`repos/o/r/compare/${BASE2}...${NEW}`]: o.diff ?? diff({ index: "3333333..4444444", at: "-40,3 +44,4", ctx: "function renamed() {" }) }),
   "repos/o/r/pulls/5/reviews?per_page=100": o.reviews ?? [verdict("APPROVE")],
 });
-const run = (fx: Record<string, unknown>, env: Record<string, string> = {}, d = dot({ approver: ON })) => runScript(carryStep(d), { PRS: JSON.stringify(selected), ...env }, fx);
+// What the job's merge-gate step (mode latest-rejections) reports by default here: no rejection on either PR.
+const NO_REJECTIONS = JSON.stringify({ "5": "", "6": "" });
+const run = (fx: Record<string, unknown>, env: Record<string, string> = {}, d = dot({ approver: ON })) =>
+  runScript(carryStep(d), { PRS: JSON.stringify(selected), REJECTIONS: NO_REJECTIONS, ...env }, fx);
+/** A verdict lane with no gate in the graph: no merge policy to ask, so the default definition, in the script. */
+const NO_POLICY = `digraph t {
+  approver [type=pr-review, role="agents/roles/approver.md", context="pr-review", select="sweep", schedule="*/15 * * * *", post="review", ${ON}]
+}`;
 
 describe("the carry job", () => {
   it("restates the verdict on the new head when only blob ids, positions and hunk headings differ (a rebase)", () => {
@@ -208,7 +225,7 @@ describe("the carry job", () => {
   it("a carried verdict carries again", () => {
     const first = run(world()).posted[0].payload;
     const NEWER = "c".repeat(40);
-    const r = runScript(carryStep(dot({ approver: ON })), { PRS: JSON.stringify([{ number: 5, sha: NEWER }]) }, {
+    const r = runScript(carryStep(dot({ approver: ON })), { PRS: JSON.stringify([{ number: 5, sha: NEWER }]), REJECTIONS: NO_REJECTIONS }, {
       "repos/o/r/pulls/5": prJson({ head: { sha: NEWER } }),
       [`repos/o/r/compare/${BASE2}...${NEWER}`]: diff(),
       "repos/o/r/pulls/5/reviews?per_page=100": [verdict("APPROVE"), { user: { login: BOT }, commit_id: NEW, submitted_at: "2026-11-21T10:00:00Z", body: first.body }],
@@ -281,7 +298,7 @@ describe("the carry job", () => {
   });
 
   it("the other selected heads pass through, each with its hash", () => {
-    const r = runScript(carryStep(dot({ approver: ON })), { PRS: JSON.stringify([...selected, { number: 6, sha: "6".repeat(40), base: "main" }]) }, {
+    const r = runScript(carryStep(dot({ approver: ON })), { PRS: JSON.stringify([...selected, { number: 6, sha: "6".repeat(40), base: "main" }]), REJECTIONS: NO_REJECTIONS }, {
       ...world(),
       "repos/o/r/pulls/6": prJson({ head: { sha: "6".repeat(40) } }),
       [`repos/o/r/compare/${BASE2}...${"6".repeat(40)}`]: diff({ added: "six" }),
@@ -292,7 +309,64 @@ describe("the carry job", () => {
   });
 });
 
-describe("an approval a later rejection overrode is not carried (the gate takes the latest verdict, and counts a rejection from anyone)", () => {
+describe("an approval is not carried past a rejection the gate's own policy counts", () => {
+  const at = "2026-11-20T10:00:00Z"; // the APPROVE on the old head
+  const withRejections = (r: unknown) => run(world({ comments: null }), { REJECTIONS: typeof r === "string" ? r : JSON.stringify(r) });
+
+  it("the job asks the merge-gate action, with the gate's policy from the base branch", () => {
+    for (const edge of ["", 'start -> approver [on="pull_request.synchronize"]']) {
+      const job = wf(dot({ approver: ON, edge })).jobs.approver_carry;
+      const ask = job.steps.find((s: any) => s.id === "rejections");
+      expect(ask.with).toEqual({ mode: "latest-rejections", prs: "${{ needs.approver_select.outputs.prs }}", token: "${{ github.token }}", "policy-path": "agents/policy/merge.yaml" });
+      expect(job.steps.find((s: any) => s.name === "Checkout the merge policy (base branch)").with.ref).toBe("main");
+      expect(job.steps.find((s: any) => s.id === "carry").env.REJECTIONS).toBe("${{ steps.rejections.outputs.rejections }}");
+      // The script holds no second definition of a rejection.
+      expect(job.steps.find((s: any) => s.id === "carry").run).not.toContain("REJECT_WORD)");
+    }
+    // The configured verdict words reach it; vendored, the action comes from that base checkout.
+    expect(wf(dot({ approver: ON }), { verdicts: ["LGTM", "REWORK", "HUMAN"] as any }).jobs.approver_carry.steps.find((s: any) => s.id === "rejections").with.verdicts).toBe("LGTM,REWORK,HUMAN");
+    const vend = wf(dot({ approver: ON }), { runtime: { mode: "vendored" } as any }).jobs.approver_carry;
+    expect(vend.steps.find((s: any) => s.name === "Checkout the merge policy (base branch)").with["sparse-checkout"]).toBe("agents/policy\n.github/actions/merge-gate");
+    expect(vend.steps.find((s: any) => s.id === "rejections").uses).toBe("./.github/actions/merge-gate");
+  });
+
+  it("a rejection after the approval (or in the same second) blocks it; one before does not; none does not", () => {
+    expect(withRejections({ "5": "2026-11-20T11:00:00Z" }).posted).toEqual([]);
+    expect(withRejections({ "5": "2026-11-20T11:00:00Z" }).stdout).toContain("changes were requested after the approval");
+    expect(withRejections({ "5": at }).posted).toEqual([]);
+    expect(withRejections({ "5": "2026-11-20T09:00:00Z" }).posted).toHaveLength(1);
+    expect(withRejections({ "5": "" }).posted).toHaveLength(1);
+  });
+
+  it("what could not be established carries nothing: no policy, a bad pattern, an unreadable PR, a missing or garbled answer", () => {
+    for (const r of [{ "5": "unreadable" }, {}, "", "null", "not json", "[]"]) {
+      const out = withRejections(r);
+      expect(out.status).toBe(0);
+      expect(out.posted).toEqual([]);
+      expect(out.prs.map((p: any) => p.number)).toEqual([5]);
+    }
+  });
+
+  it("a verdict that is not an approval is carried whatever the answer", () => {
+    const r = run(world({ reviews: [verdict("ESCALATE")], comments: null }), { REJECTIONS: JSON.stringify({ "5": "unreadable" }) });
+    expect(r.posted).toHaveLength(1);
+  });
+
+  it("the lane's own policy= is the one asked", () => {
+    const d = dot({ approver: `${ON}, policy="agents/policy/merge.yaml"` });
+    expect(wf(d).jobs.approver_carry.steps.find((s: any) => s.id === "rejections").with["policy-path"]).toBe("agents/policy/merge.yaml");
+  });
+});
+
+describe("with no merge policy to ask (no gate names one): the gate's DEFAULT definition, in the script", () => {
+  const run = (fx: Record<string, unknown>, env: Record<string, string> = {}) => runScript(carryStep(NO_POLICY), { PRS: JSON.stringify(selected), ...env }, fx);
+
+  it("the job checks nothing out and calls no action", () => {
+    const job = wf(NO_POLICY).jobs.approver_carry;
+    expect(job.steps.map((s: any) => s.name)).toEqual(["Mint app token", "Carry verdicts across an unchanged diff"]);
+    expect(job.steps.find((s: any) => s.id === "carry").env.REJECTIONS).toBeUndefined();
+  });
+
   const after = "2026-11-20T11:00:00Z"; // after the APPROVE on the old head (10:00)
   const before = "2026-11-20T09:00:00Z";
   const left = (r: ReturnType<typeof run>) => {
@@ -340,7 +414,7 @@ describe("an approval a later rejection overrode is not carried (the gate takes 
   });
 
   it("the configured words are the ones looked for", () => {
-    const step = wf(dot({ approver: ON }), { verdicts: ["LGTM", "REWORK", "HUMAN"] as any }).jobs.approver_carry.steps.find((s: any) => s.id === "carry");
+    const step = wf(NO_POLICY, { verdicts: ["LGTM", "REWORK", "HUMAN"] as any }).jobs.approver_carry.steps.find((s: any) => s.id === "carry");
     expect(step.env).toMatchObject({ APPROVE_LINE: "**Verdict:** LGTM", REJECT_WORD: "REWORK" });
   });
 });
@@ -386,18 +460,19 @@ describe("a re-review requested between selection and the carry", () => {
 
   it("the label is read immediately before the verdict is restated; with it on, the head goes to the agent", () => {
     expect(step().env.REREVIEW_LABEL).toBe("re-review");
-    const asked = runScript(step(), { PRS: JSON.stringify(selected) }, { ...world(), [LABELS]: [{ name: "bug" }, { name: "re-review" }] });
+    const asked = runScript(step(), { PRS: JSON.stringify(selected), REJECTIONS: NO_REJECTIONS }, { ...world(), [LABELS]: [{ name: "bug" }, { name: "re-review" }] });
     expect(asked.posted).toEqual([]);
     expect(asked.prs).toHaveLength(1);
     expect(asked.stdout).toContain("a re-review was requested");
-    const quiet = runScript(step(), { PRS: JSON.stringify(selected) }, { ...world(), [LABELS]: [{ name: "bug" }] });
+    const quiet = runScript(step(), { PRS: JSON.stringify(selected), REJECTIONS: NO_REJECTIONS }, { ...world(), [LABELS]: [{ name: "bug" }] });
     expect(quiet.posted).toHaveLength(1);
   });
 
   it("labels that cannot be read: the agent decides", () => {
-    const r = runScript(step(), { PRS: JSON.stringify(selected) }, world());
+    const r = runScript(step(), { PRS: JSON.stringify(selected), REJECTIONS: NO_REJECTIONS }, world());
     expect(r.posted).toEqual([]);
     expect(r.prs).toHaveLength(1);
+    expect(r.stdout).toContain("could not read the PR's labels");
   });
 
   it("no re-review label configured: no read", () => {

@@ -29,6 +29,7 @@ import {
   SWEEP_START_EVENTS,
   sweepStartEventsOf,
   parseWaitFor,
+  carriesVerdicts,
   parseRecheckOn,
   parseRuleVerdicts,
   ruleVerdictPolicyOf,
@@ -1357,7 +1358,7 @@ export function validate(ir: Harness, deps: ValidateDeps = {}): Diagnostic[] {
       // scheduled lanes push to the base branch through the same strip-and-push
       // composite the producer uses.
       if (n.type === "producer" || n.type === "scheduled-agent") needed.add("agent-fallback");
-      if (n.type === "merge-gate" || ruleVerdictsOf(n, ir.nodes)) needed.add("merge-gate");
+      if (n.type === "merge-gate" || ruleVerdictsOf(n, ir.nodes) || (carriesVerdicts(n, ir.config) && ruleVerdictPolicyOf(n, ir.nodes))) needed.add("merge-gate");
       if (hybrid && hasSkipGuard(n, ir.config)) needed.add("pr-scope");
       if (n.type === "pr-review" && n.attrs.gates !== undefined) needed.add("wait-for-checks");
     }

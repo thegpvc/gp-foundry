@@ -170,7 +170,7 @@ vi.mock("@actions/github", () => ({
   },
   context: { repo: { owner: "o", repo: "r" } },
 }));
-const { run } = await import("./index.js");
+const { run, latestRejectionAt, collectVerdictEvents, verdictMarkers } = await import("./index.js");
 
 describe("the action, mode rule-verdicts", () => {
   const dir = mkdtempSync(join(tmpdir(), "gpf-rules-"));
@@ -224,5 +224,89 @@ describe("the action, mode rule-verdicts", () => {
     inputs.merge = "off";
     await run();
     expect(failures[0]).toContain("not both");
+  });
+});
+
+// ── mode: latest-rejections (carry_verdicts=) ────────────────────────────────
+
+describe("latestRejectionAt: the gate's own definition of a rejection", () => {
+  const T = (h: number) => `2026-11-20T${String(h).padStart(2, "0")}:00:00Z`;
+  const review = (o: Record<string, unknown>) => ({ submitted_at: T(11), commit_id: "abc", state: "COMMENTED", body: "", user: { login: "carol" }, author_association: "NONE", ...o });
+  const POLICY = { botLogin: "bot[bot]" } as any;
+
+  it("a CHANGES_REQUESTED review from anyone; a comment-review with the default rejection marker", () => {
+    expect(latestRejectionAt([review({ state: "CHANGES_REQUESTED" })], undefined, POLICY)).toBe(T(11));
+    expect(latestRejectionAt([review({ body: "No.\n\n**Verdict:** REQUEST_CHANGES" })], undefined, POLICY)).toBe(T(11));
+    expect(latestRejectionAt([review({ body: "a question" }), review({ state: "APPROVED" })], undefined, POLICY)).toBe("");
+    // An approval that quotes the marker is an approval.
+    expect(latestRejectionAt([review({ body: "Verdict was REQUEST_CHANGES; fixed.\n\n**Verdict:** APPROVE" })], undefined, POLICY)).toBe("");
+  });
+
+  it("the newest one is reported", () => {
+    expect(latestRejectionAt([review({ state: "CHANGES_REQUESTED", submitted_at: T(12) }), review({ state: "CHANGES_REQUESTED", submitted_at: T(9) })], undefined, POLICY)).toBe(T(12));
+  });
+
+  it("a policy's own rejection_body_regex is the one applied — a rejection only it recognises counts", () => {
+    const custom = { ...POLICY, rejectionBodyRegex: "^BLOCKED:" };
+    const blocked = review({ body: "BLOCKED: do not ship this" });
+    expect(latestRejectionAt([blocked], undefined, POLICY)).toBe(""); // the default marker does not see it
+    expect(latestRejectionAt([blocked], undefined, custom)).toBe(T(11));
+    // …and what only the default marker would have matched no longer does.
+    expect(latestRejectionAt([review({ body: "**Verdict:** REQUEST_CHANGES" })], undefined, custom)).toBe("");
+  });
+
+  it("PR comments count exactly when the policy counts them (allow_comment_approvals)", () => {
+    const comment = { created_at: T(13), body: "**Verdict:** REQUEST_CHANGES", user: { login: "carol" }, author_association: "NONE" };
+    // Off: the caller passes none, and one passed anyway is not countable.
+    expect(latestRejectionAt([], undefined, POLICY)).toBe("");
+    expect(latestRejectionAt([], [comment], POLICY)).toBe("");
+    expect(latestRejectionAt([], [comment], { ...POLICY, allowCommentApprovals: true })).toBe(T(13));
+  });
+
+  it("is built from the same events the gate builds", () => {
+    const markers = verdictMarkers(POLICY);
+    const events = collectVerdictEvents([review({ state: "CHANGES_REQUESTED" }), review({ state: "APPROVED", submitted_at: T(12) })], undefined, markers);
+    expect(events.map((e: any) => e.kind)).toEqual(["reject", "approve"]);
+  });
+});
+
+describe("the action, mode latest-rejections", () => {
+  const dir = mkdtempSync(join(tmpdir(), "gpf-rejections-"));
+  const write = (name: string, text: string) => {
+    const p = join(dir, name);
+    writeFileSync(p, text);
+    return p;
+  };
+  const prs = JSON.stringify([{ number: 5, sha: "5".repeat(40) }, { number: 6, sha: "6".repeat(40) }]);
+  beforeEach(() => {
+    for (const k of Object.keys(inputs)) delete inputs[k];
+    for (const k of Object.keys(outputs)) delete outputs[k];
+    failures.length = 0;
+    calls.length = 0;
+    // The stub's paginate serves prFiles[n] for a pull_number: here, that PR's reviews.
+    (prFiles as any)[5] = [{ submitted_at: "2026-11-20T11:00:00Z", commit_id: "x", state: "COMMENTED", body: "BLOCKED: no", user: { login: "carol" }, author_association: "NONE" }];
+    (prFiles as any)[6] = [];
+    Object.assign(inputs, { mode: "latest-rejections", token: "t", prs });
+  });
+
+  it("reports each PR's newest rejection under the policy's own pattern, and only reads", async () => {
+    inputs["policy-path"] = write("custom.yaml", 'rejection_body_regex: "^BLOCKED:"\n');
+    await run();
+    expect(failures).toEqual([]);
+    expect(JSON.parse(outputs.rejections!)).toEqual({ "5": "2026-11-20T11:00:00Z", "6": "" });
+    expect(outputs.merged).toBeUndefined();
+    // Under the default pattern that review is no rejection.
+    inputs["policy-path"] = write("default.yaml", "require_ci: true\n");
+    await run();
+    expect(JSON.parse(outputs.rejections!)).toEqual({ "5": "", "6": "" });
+  });
+
+  it("no policy file, an unparsable one, or a pattern that does not compile: every PR is unreadable, and the run does not fail", async () => {
+    for (const path of [join(dir, "absent.yaml"), write("scalar.yaml", "just a string\n"), write("bad.yaml", 'rejection_body_regex: "(unclosed"\n')]) {
+      inputs["policy-path"] = path;
+      await run();
+      expect(failures).toEqual([]);
+      expect(JSON.parse(outputs.rejections!)).toEqual({ "5": "unreadable", "6": "unreadable" });
+    }
   });
 });
