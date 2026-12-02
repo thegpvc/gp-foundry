@@ -39,6 +39,7 @@ import {
   dispatchedSweepsOf,
   sweepStartEventsOf,
   sweepOwnJobNames,
+  laneFeedJobId,
   waitForOf,
   WAIT_FOR_SECONDS,
   explainGateOf,
@@ -55,6 +56,7 @@ import {
 } from "./attrs.js";
 import { appTokenStep, runStep, tokenExpr } from "./steps.js";
 import { MARK_APP } from "../shared/candidates.js";
+import { emitSweepRules } from "./rule-verdicts.js";
 import { resolveAuth } from "../auth/auth.js";
 
 const PR_NUMBER = "${{ github.event.pull_request.number }}";
@@ -92,6 +94,16 @@ export function emitPreJob(ctx: EmitContext): WorkflowJobFragment | null {
  * The jobs that run beside or AFTER the node's own: a sweep's record of the
  * heads it covered, and (explain_on=) its reasons handed to the gate.
  */
+/**
+ * The jobs between a sweep's select job and the lane: rule_verdicts=' job, which
+ * posts the verdicts the merge policy already decides and hands the lane the rest.
+ */
+export function emitMidJobs(ctx: EmitContext): WorkflowJobFragment[] {
+  if (!isSweep(ctx.node)) return [];
+  const rules = emitSweepRules(ctx);
+  return rules ? [rules] : [];
+}
+
 export function emitPostJobs(ctx: EmitContext): WorkflowJobFragment[] {
   if (!isSweep(ctx.node)) return [];
   const explain = emitSweepExplain(ctx);
@@ -934,7 +946,8 @@ function emitSweepMark(ctx: EmitContext): WorkflowJobFragment {
     name: `${node.id} sweep mark`,
     displayName: `${node.id} mark`,
     stepName: "Mark the heads this sweep covered",
-    select: preJobId(node),
+    // rule_verdicts=: the heads the lane ran on are those its rules job left.
+    select: laneFeedJobId(node, ctx.nodes ?? []),
     lane: node.id,
     // Reads the reviews: the lane's post-condition is the bot's verdict on the head.
     permissions: { checks: "write", actions: "read", "pull-requests": "read" },

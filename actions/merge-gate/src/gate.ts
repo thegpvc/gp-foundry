@@ -887,6 +887,39 @@ export function validateHandoffClauses(raw: unknown): HandoffClause[] | undefine
   return raw as HandoffClause[];
 }
 
+/** Text from a policy file, made safe to quote in a review: one line, no code fence, no HTML comment. */
+function quotable(s: string): string {
+  return s.replace(/[`\r\n]/g, " ").replace(/<!--|-->/g, "").trim();
+}
+
+/**
+ * A rule-decided verdict (`rule_verdicts=` on a verdict lane, #66): the first of
+ * the named clauses the policy already fails on these files, in gate order
+ * (size, then protected paths). The gate holds such a head for a person
+ * whatever a reviewer says, so the lane escalates it without running its agent.
+ *
+ * The reason quotes only the policy (its pattern, its limit) and counts — never
+ * a file path: paths are the PR author's text, and the reason goes into a review
+ * body whose last visible line must stay the verdict.
+ */
+export function ruleVerdict(
+  files: PrFile[],
+  policy: Pick<MergePolicy, "maxAdditions" | "excludeGlobs" | "protectedPaths" | "protectedPathExcludeGlobs">,
+  rules: readonly HandoffClause[],
+): { rule: HandoffClause; reason: string } | undefined {
+  if (rules.includes("too-large") && typeof policy.maxAdditions === "number") {
+    const additions = handWrittenAdditions(files, policy.excludeGlobs);
+    if (additions > policy.maxAdditions) {
+      return { rule: "too-large", reason: `the diff is larger than the merge policy allows without a person (+${additions} hand-written additions, limit +${policy.maxAdditions})` };
+    }
+  }
+  if (rules.includes("protected-path")) {
+    const pattern = firstProtectedPath(files, policy.protectedPaths, policy.protectedPathExcludeGlobs);
+    if (pattern) return { rule: "protected-path", reason: `it touches the protected path \`${quotable(pattern)}\`, which the merge policy reserves for a person` };
+  }
+  return undefined;
+}
+
 /** What a sign-off may clear in the check (`signoff_clears`). */
 export const SIGNOFF_CLEARS = ["handoff-clauses", "agent-escalate", "escalation-label"] as const;
 export type SignoffClear = (typeof SIGNOFF_CLEARS)[number];

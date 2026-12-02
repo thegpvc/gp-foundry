@@ -143,7 +143,7 @@ describe("the wiring", () => {
     const only = "${{ github.event.pull_request.number || inputs.pr }}";
     expect(job.steps.find((s: any) => s.id === "scope").with.only).toBe(only);
     const env = job.steps.find((s: any) => s.id === "select").env;
-    expect(env).toMatchObject({ ONLY_PR: only, EVENT_PR: "${{ github.event.pull_request.number }}", OWN_JOBS: "approver select\napprover mark\napprover explain", JOB_PREFIX: "approver #" });
+    expect(env).toMatchObject({ ONLY_PR: only, EVENT_PR: "${{ github.event.pull_request.number }}", OWN_JOBS: "approver select\napprover rules\napprover mark\napprover explain", JOB_PREFIX: "approver #" });
   });
 
   it("vendored: an event run takes the scope action from the base ref, never the PR's copy", () => {

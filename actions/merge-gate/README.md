@@ -340,6 +340,34 @@ Filter by the app slug: anyone with a token that can write checks can create a r
 the same name. With a re-review label on the PR, only records after the label was added
 count (see Re-review above).
 
+## Rule-decided verdicts (`mode: rule-verdicts`)
+
+The size and protected-path clauses hand a change to a person whatever a reviewer
+says. A verdict lane with `rule_verdicts="protected-path, too-large"` does not run
+its agent to restate that: a job ahead of the agent calls this action with
+`mode: rule-verdicts`, the heads the lane selected (`prs`) and the clauses that may
+decide (`rules`).
+
+In this mode the action is not a gate. It reads each PR's changed files — the same
+listing, globs and counting the gate's own clauses use (`ruleVerdict` in `gate.ts`) —
+and sets two outputs: `rule-decided`, the heads a rule decides, each with `rule` and
+a one-sentence `reason`; and `rule-remaining`, the rest. It writes nothing: the
+workflow posts the `**Verdict:** ESCALATE` review with the lane's own token, and the
+gate then reads that review as the bot's escalation like any other (the check is
+`action_required`; an escalated head is never merged). The gate still applies the
+clause itself, so a head this mode does not decide is held all the same.
+
+- **The policy is the base branch's.** The compiled job checks out `repo.base_branch`
+  before calling the action, on every trigger — a run started by a `pull_request`
+  event would otherwise read the PR's own copy.
+- **The reason quotes only the policy** (the matching pattern, the limit) and counts,
+  never a file name: it goes into a review body whose last visible line must stay the
+  verdict.
+- **Every doubt leaves the head to the agent**: a PR that cannot be read, a head that
+  moved since it was selected, a closed PR, no policy file on the base branch yet.
+
+`token` needs only `pull-requests: read`.
+
 ## Verdict markers
 
 Review bodies are matched as a reader sees them: HTML comments removed (the
@@ -385,7 +413,8 @@ one identity. A rejection counts from anyone, including the author.
 | `clean-rebase`| no       | Override the rebase check with `"true"`/`"false"`; inferred from mergeable state otherwise. |
 | `checks-token` | no      | Token for reading (and, in evaluate mode, writing) check runs; pass GITHUB_TOKEN. |
 | `verdicts`    | no       | The verdict words, approve / request changes / escalate (default `APPROVE,REQUEST_CHANGES,ESCALATE`). |
-| `mode`        | no       | `merge` (default when `merge` is unset) or `evaluate` (publish a check run per head, never merge). Not together with `merge`. |
+| `mode`        | no       | `merge` (default when `merge` is unset), `evaluate` (publish a check run per head, never merge) or `rule-verdicts` (report which selected heads the policy already decides; not a gate run). Not together with `merge`. |
+| `rules`, `prs` | rule-verdicts | Mode `rule-verdicts`: the clauses that may decide (`protected-path`, `too-large`) and the select job's JSON list of heads. See above. |
 | `check-name`  | evaluate | The check run evaluate mode publishes. |
 | `authors`, `opt-in-label`, `skip-labels`, `skip-bot-authors` | no | Evaluate-mode PR selection (comma-separated logins / labels; `"true"`). |
 | `rereview-label` | no   | With `merge`: the re-review label (see above). Empty: off. |
@@ -396,6 +425,7 @@ one identity. A rejection counts from anyone, including the author.
 
 `action`, `code`, `reason`, `label` (when labeling), and `merged` (`"true"` if
 this run merged the PR). Evaluate mode sets `evaluated` and `checks-written`.
+Mode `rule-verdicts` sets only `rule-decided` and `rule-remaining`.
 
 ## Policy file
 

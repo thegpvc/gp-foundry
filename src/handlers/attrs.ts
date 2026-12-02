@@ -25,7 +25,7 @@ export const KNOWN_NODE_ATTRS: ReadonlySet<string> = new Set([
   "permissions", "on_complete_label", "cancel_in_progress", "checkout",
   "title", "harness_ref", "persist_credentials", "repo_guides", "runs_on", "opt_in_label",
   "mode", "merge", "check_name", "requires_review", "post", "post_marker", "quiet_verdicts", "verdict_check", "no_changes_comment", "comment_target", "dispatch",
-  "hold_on_review_requests", "explain_on", "bot_schedule", "merge_bots", "wait_for",
+  "hold_on_review_requests", "explain_on", "bot_schedule", "merge_bots", "wait_for", "rule_verdicts",
 ]);
 
 /** Every attribute an edge may carry. */
@@ -660,13 +660,88 @@ export function waitForOf(node: HarnessNode): WaitForSpec[] {
   }
 }
 
+// ── rule_verdicts= (#66) ─────────────────────────────────────────────────────
+
+/**
+ * The merge-policy clauses a verdict can be decided by without the agent: the
+ * ones that hand a change to a person whatever a reviewer says. The same names
+ * the merge gate gives its clauses (and its `handoff_clauses`).
+ */
+export const RULE_VERDICT_RULES = ["protected-path", "too-large"] as const;
+export type RuleVerdictRule = (typeof RULE_VERDICT_RULES)[number];
+
+/** `rule_verdicts="protected-path, too-large"`. Throws on a malformed value. */
+export function parseRuleVerdicts(node: HarnessNode): RuleVerdictRule[] {
+  const raw = node.attrs.rule_verdicts;
+  if (raw === undefined) return [];
+  const where = `node '${node.id}': rule_verdicts=`;
+  if (typeof raw !== "string" || !raw.trim()) throw new Error(`${where} must be a non-empty list of policy rules: ${RULE_VERDICT_RULES.join(", ")}`);
+  const out: RuleVerdictRule[] = [];
+  for (const entry of raw.split(",").map((s) => s.trim()).filter(Boolean)) {
+    if (!(RULE_VERDICT_RULES as readonly string[]).includes(entry)) {
+      throw new Error(`${where} '${entry}' is not a rule a verdict can be decided by — only ${RULE_VERDICT_RULES.join(" and ")}, the policy clauses that hand a change to a person`);
+    }
+    if (!out.includes(entry as RuleVerdictRule)) out.push(entry as RuleVerdictRule);
+  }
+  if (!out.length) throw new Error(`${where} has no entries`);
+  return out;
+}
+
+/**
+ * The policy file a lane's rule verdicts are computed from: its own `policy=`,
+ * else the policy of the graph's merge gates when they all name the same one.
+ * Undefined: none, or the gates disagree — validate() asks for `policy=`.
+ */
+export function ruleVerdictPolicyOf(node: HarnessNode, nodes: HarnessNode[]): string | undefined {
+  if (node.files.policy) return node.files.policy;
+  const policies = new Set(nodes.filter((n) => n.type === "merge-gate" && n.files.policy).map((n) => n.files.policy!));
+  return policies.size === 1 ? [...policies][0] : undefined;
+}
+
+/**
+ * `rule_verdicts=` on a verdict lane (a sweep with post="review"), #66: where
+ * the merge policy's protected paths or size limit already hand a head to a
+ * person, a `<node>_rules` job posts the lane's ESCALATE verdict with the rule
+ * as the reason and the agent is not run on that head. Computed from the BASE
+ * branch's policy file, never the PR's copy. Undefined: off, or not fully
+ * formed (validate() reports it) — the agent then decides every head, as before.
+ */
+export function ruleVerdictsOf(node: HarnessNode, nodes: HarnessNode[]): { rules: RuleVerdictRule[]; policy: string } | undefined {
+  if (node.attrs.rule_verdicts === undefined || !isSweep(node) || !postsReview(node)) return undefined;
+  let rules: RuleVerdictRule[];
+  try {
+    rules = parseRuleVerdicts(node);
+  } catch {
+    return undefined;
+  }
+  const policy = ruleVerdictPolicyOf(node, nodes);
+  return policy ? { rules, policy } : undefined;
+}
+
+/** The job that posts a lane's rule-decided verdicts, between its select job and the lane. */
+export function rulesJobId(node: HarnessNode): string {
+  return `${node.id}_rules`;
+}
+
+/**
+ * The job a sweep lane's matrix comes from (and its mark job reads): the rules
+ * job when rule_verdicts= is on — it hands on the heads no rule decided — else
+ * the select job.
+ */
+export function laneFeedJobId(node: HarnessNode, nodes: HarnessNode[]): string {
+  return ruleVerdictsOf(node, nodes) ? rulesJobId(node) : preJobId(node);
+}
+
+/** `<!-- gp-foundry:rule-verdict:` — the prefix of the marker on a rule-decided verdict, completed as `<node>:<rule> -->`. */
+export const RULE_VERDICT_MARKER_PREFIX = "<!-- gp-foundry:rule-verdict:";
+
 /**
  * The job names (check-run names) of a sweep's own workflow, apart from its
  * per-PR lane jobs (sweepJobNamePrefix). In a run an event started they sit on
  * the PR's head like CI does, and are not CI.
  */
 export function sweepOwnJobNames(node: HarnessNode): string[] {
-  return [`${node.id} select`, `${node.id} mark`, `${node.id} explain`];
+  return [`${node.id} select`, `${node.id} rules`, `${node.id} mark`, `${node.id} explain`];
 }
 
 // ── dispatch= ────────────────────────────────────────────────────────────────

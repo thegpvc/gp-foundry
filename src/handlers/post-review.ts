@@ -302,7 +302,7 @@ fi
  * token whose workflow_dispatch starts a run. Best effort: a failed dispatch is a
  * warning; the target's own schedule still runs it.
  */
-const DISPATCH_FN = `# dispatch=: wake each target workflow now, rather than at its next scheduled
+export const DISPATCH_FN = `# dispatch=: wake each target workflow now, rather than at its next scheduled
 # run. One "<workflow file> <pr|->" per line; pr passes this PR as the \`pr\`
 # input. Best effort: the target's own schedule still runs it.
 dispatch_to() {
@@ -326,6 +326,10 @@ dispatch_to() {
  */
 export function postDispatchTargets(ctx: EmitContext): { targets: string[]; quietGates: string[] }["targets"] {
   return postDispatch(ctx).all;
+}
+/** The dispatch= targets alone, as `<file> <pr|->` lines: what any posted review of this lane wakes. */
+export function postedDispatchTargets(ctx: EmitContext): string[] {
+  return postDispatch(ctx).targets;
 }
 function postDispatch(ctx: EmitContext): { targets: string[]; quietGates: string[]; all: string[] } {
   if (!postsReview(ctx.node)) return { targets: [], quietGates: [], all: [] };

@@ -29,6 +29,9 @@ import {
   SWEEP_START_EVENTS,
   sweepStartEventsOf,
   parseWaitFor,
+  parseRuleVerdicts,
+  ruleVerdictPolicyOf,
+  ruleVerdictsOf,
   sweptCheckName,
   sweepFailedCheckName,
   sweepIdleCheckName,
@@ -961,6 +964,46 @@ export function validate(ir: Harness, deps: ValidateDeps = {}): Diagnostic[] {
         }
       }
     }
+    if (n.attrs.rule_verdicts !== undefined) {
+      const at = { node: n.id, line: n.line };
+      let parsed = false;
+      try {
+        parseRuleVerdicts(n);
+        parsed = true;
+      } catch (e) {
+        diags.push({ level: "error", code: "node.bad-rule-verdicts", message: (e as Error).message, where: at, hint: `e.g. rule_verdicts="protected-path, too-large"` });
+      }
+      const gatePolicies = [...new Set(ir.nodes.filter((g) => g.type === "merge-gate" && g.files.policy).map((g) => g.files.policy!))];
+      if (!parsed) {
+        // reported above
+      } else if (!(postsReview(n) && isSweep(n)) || diamondMembers.has(n.id)) {
+        diags.push({
+          level: "error",
+          code: "node.rule-verdicts-unsupported",
+          message: `rule_verdicts= on '${n.id}' needs a verdict lane: a pr-review sweep (select="sweep") with post="review" — the verdict is posted for the lane by a workflow step, which only such a lane has`,
+          where: at,
+        });
+      } else if (!ruleVerdictPolicyOf(n, ir.nodes)) {
+        diags.push({
+          level: "error",
+          code: "node.rule-verdicts-no-policy",
+          message: gatePolicies.length
+            ? `rule_verdicts= on '${n.id}': the graph's merge gates name different policies (${gatePolicies.join(", ")}), so which one decides is not clear`
+            : `rule_verdicts= on '${n.id}': there is no merge policy to decide by — no merge-gate in the graph names one`,
+          where: at,
+          hint: `set policy="<the gate's policy file>" on '${n.id}'`,
+        });
+      } else if (n.files.policy && gatePolicies.length && !gatePolicies.includes(n.files.policy)) {
+        // The lane would escalate by one rule book while the gate enforces another.
+        diags.push({
+          level: "error",
+          code: "node.rule-verdicts-policy-mismatch",
+          message: `rule_verdicts= on '${n.id}' decides by policy="${n.files.policy}", which no merge gate enforces (${gatePolicies.join(", ")}) — a rule-decided verdict must restate a rule the gate applies`,
+          where: at,
+          hint: `drop policy= from '${n.id}' to use the gate's, or name the same file`,
+        });
+      }
+    }
     if (n.attrs.explain_on !== undefined) {
       const at = { node: n.id, line: n.line };
       const target = typeof n.attrs.explain_on === "string" ? ir.nodes.find((m) => m.id === n.attrs.explain_on) : undefined;
@@ -1244,7 +1287,7 @@ export function validate(ir: Harness, deps: ValidateDeps = {}): Diagnostic[] {
       // scheduled lanes push to the base branch through the same strip-and-push
       // composite the producer uses.
       if (n.type === "producer" || n.type === "scheduled-agent") needed.add("agent-fallback");
-      if (n.type === "merge-gate") needed.add("merge-gate");
+      if (n.type === "merge-gate" || ruleVerdictsOf(n, ir.nodes)) needed.add("merge-gate");
       if (hybrid && hasSkipGuard(n, ir.config)) needed.add("pr-scope");
       if (n.type === "pr-review" && n.attrs.gates !== undefined) needed.add("wait-for-checks");
     }

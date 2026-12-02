@@ -55,6 +55,7 @@ import {
 import { parseVerdictWords, quietVerdictOf, verdictLine, verdictRegexSource, type QuietCheckRunLike, type VerdictWords } from "../../../src/shared/verdicts.js";
 import { commitAuthorOf, inScope, isAgentWritten, isBotWritten, isGitHubSignedBy, type Rollout } from "../../../src/shared/scope.js";
 import { isFresh, requestedAt, type LabelEvent } from "../../../src/shared/rereview.js";
+import { decideByRule, parseRules, parseSelected } from "./rules.js";
 import { excludeLabelQualifier, reviewedByQualifier, rotatingWindow, searchCandidates, type Candidate } from "../../../src/shared/candidates.js";
 
 interface PolicyFile extends MergePolicy, VerdictTrustPolicy {
@@ -1449,6 +1450,43 @@ export async function run(): Promise<void> {
     const baseBranch = core.getInput("base-branch") || "main";
     const branchPrefixInput = core.getInput("branch-prefix");
     const dryRun = core.getInput("dry-run") === "true";
+
+    // rule-verdicts (#66): not a gate run. Which of the heads a verdict lane
+    // selected does the policy already decide? Reads and reports; see rules.ts.
+    if (core.getInput("mode").trim() === "rule-verdicts") {
+      if (core.getInput("merge").trim()) throw new Error(`set merge or mode, not both (got mode="rule-verdicts" with merge)`);
+      const rules = parseRules(core.getInput("rules"));
+      const selected = parseSelected(core.getInput("prs"));
+      // The workflow checks the policy out from the base branch. Until the harness
+      // is merged there is none: nothing is decided by rule, the lane's agent decides.
+      let rulePolicy: PolicyFile | undefined;
+      if (existsSync(policyPath)) rulePolicy = loadPolicy(policyPath);
+      else core.notice(`merge-gate: no policy at ${policyPath} on the base branch yet — no verdict is decided by rule`);
+      const octokit = github.getOctokit(token);
+      const { owner, repo } = github.context.repo;
+      const { decided, remaining } = await decideByRule(
+        selected,
+        rulePolicy,
+        rules,
+        {
+          head: async (number) => {
+            const pr = (await octokit.rest.pulls.get({ owner, repo, pull_number: number })).data;
+            return { sha: pr.head.sha, state: pr.state };
+          },
+          files: async (number) =>
+            (await octokit.paginate(octokit.rest.pulls.listFiles, { owner, repo, pull_number: number, per_page: 100 })).map((f) => ({
+              path: f.filename,
+              additions: f.additions,
+              deletions: f.deletions,
+              ...(f.previous_filename ? { previousPath: f.previous_filename } : {}),
+            })),
+        },
+        (msg) => core.info(msg),
+      );
+      core.setOutput("rule-decided", JSON.stringify(decided));
+      core.setOutput("rule-remaining", JSON.stringify(remaining));
+      return;
+    }
 
     // The single gate reads its policy from the BASE branch. On the PR that adds
     // the harness the base has none yet: an event run there has nothing to judge
