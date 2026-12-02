@@ -15,7 +15,7 @@ const DOT = `digraph t {
   start    [type=start]
   approver [type=pr-review, role="agents/roles/approver.md", context="pr-review", select="sweep", schedule="*/15 * * * *", post="review",
             wait_for="review-bot?300", quiet_verdicts="APPROVE", explain_on="gate", rule_verdicts="protected-path, too-large"]
-  gate     [type=merge-gate, policy="agents/policy/merge.yaml", schedule="*/10 * * * *", merge="off", recheck_on="CI, approver"]
+  gate     [type=merge-gate, policy="agents/policy/merge.yaml", schedule="*/10 * * * *", merge="off", recheck_on="CI"]
   start -> approver [on="pull_request.opened, pull_request.synchronize"]
 }`;
 
@@ -52,9 +52,9 @@ describe("a verdict lane with no reviewer lane", () => {
     expect(approver.jobs.approver.needs).toEqual(["approver_rules"]);
   });
 
-  it("the gate finds the quiet verdict by itself and is asked again when CI or the approver's run ends", () => {
+  it("the gate finds the quiet verdict by itself and is asked again when CI ends", () => {
     const gate = yaml.load(compile(harness()).files.find((f) => f.path.endsWith("/gate.yml"))!.contents) as any;
-    expect(gate.on.workflow_run.workflows).toEqual(["CI", "approver"]);
+    expect(gate.on.workflow_run.workflows).toEqual(["CI"]);
     const step = gate.jobs.gate.steps.find((s: any) => String(s.uses).includes("merge-gate"));
     expect(step.with["verdict-scan"]).toBe("true");
     // The event-started sweep's jobs sit on the PR's head; the gate is told they are not CI.
