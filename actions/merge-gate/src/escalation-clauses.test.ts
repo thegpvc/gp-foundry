@@ -157,15 +157,28 @@ for (const clause of ["protected-path", "too-large"] as const) {
         const onlyLabel: MergePolicy = { ...BASE, escalationLabels: ["needs-human"], signoffClears: ["escalation-label"] };
         expect(row(clause, "ESCALATE", onlyLabel, labelled)).toEqual(["action_required", "action_required", "action_required"]);
       });
-      it("the label alone (the agent approved): a PERSON's sign-off of the label answers the clause too; another App's never does", () => {
+      it("the label alone, on a head the agent did NOT escalate: signing the label off clears its own hold and nothing more — the clause still fails", () => {
         const onlyLabel: MergePolicy = { ...BASE, escalationLabels: ["needs-human"], signoffClears: ["escalation-label"] };
-        expect(row(clause, "APPROVE", onlyLabel, labelled)).toEqual(["action_required", "success", "action_required"]);
+        // An agent APPROVE on a protected-path / oversized head is exactly what the backstop is for.
+        expect(row(clause, "APPROVE", onlyLabel, labelled)).toEqual(["action_required", "failure", "action_required"]);
         const v = checkVerdict(head(clause, "APPROVE", "person", labelled), onlyLabel, NOW);
         expect(v.signedOff.map((d) => d.code)).toEqual(["escalated"]);
-        expect(v.clearedWithEscalation.map((d) => d.code)).toEqual([clause]);
+        expect(v.clearedWithEscalation).toEqual([]);
+        expect(v.decision.code).toBe(clause);
         const out = renderCheckOutput({ action: "skip", code: "x", reason: "" } as any, head(clause, "APPROVE", "person", labelled), onlyLabel as any, "gate/check");
-        expect(out.title).toBe("Ready to merge — signed off by @alice");
-        expect(out.summary).toContain("cleared by @alice's sign-off of the escalation");
+        expect(out.title).toBe(`Not ready: ${clause}`);
+        expect(out.summary).not.toContain("cleared by");
+        // The same with every clearing on, and for a head with a rejection or no verdict.
+        const all: MergePolicy = { ...BASE, escalationLabels: ["needs-human"], signoffClears: ["agent-escalate", "escalation-label"] };
+        expect(row(clause, "APPROVE", all, labelled)).toEqual(["action_required", "failure", "action_required"]);
+        expect(row(clause, "REQUEST_CHANGES", all, labelled)).toEqual(["action_required", "failure", "action_required"]);
+        expect(row(clause, "none", all, labelled)).toEqual(["action_required", "failure", "action_required"]);
+      });
+      it("the label beside an ESCALATE: the clause clears because the VERDICT's escalation is signed off", () => {
+        const v = checkVerdict(head(clause, "ESCALATE", "person", labelled), both, NOW);
+        expect(v.escalationSignedOff).toBe(true);
+        expect(v.clearedWithEscalation.map((d) => d.code)).toEqual([clause]);
+        expect(v.signedOff.map((d) => d.code)).toEqual(["escalated"]);
       });
       it("the label alone, not clearable: the clause is not cleared", () => {
         const onlyAgent: MergePolicy = { ...BASE, escalationLabels: ["needs-human"], signoffClears: ["agent-escalate"] };

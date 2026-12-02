@@ -1015,11 +1015,13 @@ export interface CheckVerdict {
  * head (#65). Those two are what a reviewer escalates FOR, so the person who
  * answers the escalation has answered them; without this their sign-off turned
  * the check from "a person decides" to a plain failure. It holds only on a head
- * whose escalation a PERSON signed off: the reviewer's ESCALATE under
- * `agent-escalate`, or an escalation label under `escalation-label` (which has
- * needed a person since 0.9.2). On any other head — APPROVE, REQUEST_CHANGES, no
- * verdict — the two clauses decide exactly as before, whoever approves, so they
- * stay the backstop for a wrong APPROVE. No configuration, and `handoffClauses`
+ * whose trusted verdict is ESCALATE and whose escalation a PERSON signed off
+ * (`agent-escalate`). On any other head — APPROVE, REQUEST_CHANGES, no verdict —
+ * the two clauses decide exactly as before, whoever approves, so they stay the
+ * backstop for a wrong APPROVE. An escalation LABEL does not change that: signed
+ * off (`escalation-label`), it clears its own hold as in 0.9.2 and nothing more;
+ * beside an ESCALATE verdict the clauses clear when the verdict's escalation is
+ * signed off, label or no label. No configuration, and `handoffClauses`
  * is untouched: listing the two there is the looser choice (any sign-off, any
  * verdict) and is no longer needed for this case.
  *
@@ -1055,10 +1057,11 @@ export function checkVerdict(pr: PullRequestFacts, policy: MergePolicy = {}, now
   const ruleSignedOff =
     agentEscalated && pr.ruleEscalation !== undefined && handoff.has(pr.ruleEscalation) && signedOff.some((d) => d.code === pr.ruleEscalation) && !!pr.signoff?.person;
   const answered = escalationSignedOff || ruleSignedOff;
-  // A person answered this head's escalation (the reviewer's, or the label's):
-  // that answers the path and size rules it was escalated for.
-  const personAnswered = escalationSignedOff || (!!label && signedOff.includes(label));
-  const clearedWithEscalation = personAnswered
+  // A person answered the reviewer's ESCALATE on this head: that answers the
+  // path and size rules it was escalated for. The verdict, not a label: on a head
+  // the reviewer did not escalate, a signed-off escalation label clears its own
+  // hold and nothing more, and the two rules stay the backstop for a wrong APPROVE.
+  const clearedWithEscalation = escalationSignedOff
     ? failing.filter((d) => (ESCALATION_CLAUSES as readonly string[]).includes(d.code) && !signedOff.includes(d))
     : [];
   const remaining = failing.filter((d) => !signedOff.includes(d) && !clearedWithEscalation.includes(d) && !(answered && d.code === "not-approved"));
