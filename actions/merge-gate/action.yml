@@ -82,7 +82,24 @@ inputs:
       No default here, so the action can tell whether a workflow set it: when
       neither `mode` nor `merge` is given, the gate runs as "merge". Do not set
       it together with `merge`.
+      "rule-verdicts" is not a gate run at all: for the heads in `prs`, report
+      which ones a rule in `rules` already decides under the policy (see those
+      inputs). It reads pull requests and writes nothing; `token` needs only
+      `pull-requests: read`.
     required: false
+  rules:
+    description: >
+      Mode rule-verdicts: the policy clauses that decide a verdict without the
+      lane's agent, comma-separated: `protected-path`, `too-large`. The compiler
+      writes it from `rule_verdicts=`.
+    required: false
+    default: ""
+  prs:
+    description: >
+      Mode rule-verdicts: the heads the lane's select job chose, as its JSON
+      list (each entry has at least `number` and `sha`). Data, never evaluated.
+    required: false
+    default: ""
   merge:
     description: >
       The single gate. "off": judge every PR in scope and publish the result as
@@ -156,6 +173,27 @@ inputs:
       verdict checks count.
     required: false
     default: ""
+  lane-checks:
+    description: >
+      Newline-separated job names of the harness's own lanes whose check runs on
+      a head are not CI: an exact name, or a prefix ending in `*`. The compiler
+      writes it for every verdict sweep a pull_request event starts (its select,
+      rules, carry, mark and explain jobs, and `<node> #*` for the lane's own).
+      Such a run is left out of the CI rollup and the required-checks test in
+      every state — in progress, cancelled, failed or successful — but only when
+      the `github-actions` app wrote it. Empty: off.
+    required: false
+    default: ""
+  verdict-scan:
+    description: >
+      With `merge` and `verdict-checks`, on the scheduled pass: "true" also lists
+      the open PRs whose head carries a verdict check from `verdict-app`, beside
+      the search for PRs the bot has reviewed — a PR whose only verdict is quiet
+      has no bot review to be found by. One paged query over the open PRs (the
+      500 most recently changed). The compiler sets it when a lane with
+      quiet_verdicts has no requires_review. Default: off.
+    required: false
+    default: "false"
   rereview-label:
     description: >
       With `merge`: the label that asks for a fresh review and verdict on the
@@ -219,6 +257,13 @@ inputs:
     default: "false"
 
 outputs:
+  rule-decided:
+    description: >
+      Mode rule-verdicts: the entries of `prs` a rule decides, as a JSON list,
+      each with `rule` (the clause) and `reason` (one sentence that quotes only
+      the policy, never a file path) added.
+  rule-remaining:
+    description: "Mode rule-verdicts: the entries of `prs` no rule decides (or that could not be read), unchanged: the lane's agent decides them."
   published-prs:
     description: >
       With `merge`: comma-separated numbers of the PRs whose result this run

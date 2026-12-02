@@ -645,7 +645,7 @@ describe('select="sweep" on pr-review', () => {
     builder  [type=producer, role="agents/roles/builder.md"]
     approver [type=pr-review, role="agents/roles/approver.md", context="pr-review", select="sweep", schedule="*/15 * * * *"]
     start    -> builder  [on="issues.opened"]
-    builder  -> approver [on="pull_request.opened"]
+    builder  -> approver
   }`;
   const wf = (dot = SWEEP) => workflow(dot, "approver");
 
@@ -695,7 +695,7 @@ describe('select="sweep" on pr-review', () => {
     });
 
     it("a half-configured sweep compiles as the plain event lane it was", () => {
-      const w = workflow(SWEEP.replace(', schedule="*/15 * * * *"', ""), "approver");
+      const w = workflow(SWEEP.replace(', schedule="*/15 * * * *"', "").replace("builder  -> approver", 'builder  -> approver [on="pull_request.opened"]'), "approver");
       expect(Object.keys(w.jobs)).toEqual(["approver"]);
       expect(w.on.pull_request.types).toContain("opened");
     });

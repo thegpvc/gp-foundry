@@ -37,6 +37,10 @@ import {
   optInLabelOf,
   parseEvaluateCheckName,
   preJobId,
+  sweepStartEventsOf,
+  sweepOwnJobNames,
+  gatePrExpr,
+  laneFeedJobId,
   skipOf,
   sweepJobNamePrefix,
   botPassJobIds,
@@ -183,7 +187,8 @@ function emitAnalyst(ctxIn: EmitContext): WorkflowJobFragment {
   const botPass = !!ctx.botPass;
   const fromMatrix = sweep || botPass;
   const skipGuard = !sweep && hasSkipGuard(node, ctx.config);
-  const pre = botPass ? botPassJobIds(node).select : preJobId(node);
+  // A sweep's heads come from its select job, or (rule_verdicts=) from the rules job after it.
+  const pre = botPass ? botPassJobIds(node).select : sweep ? laneFeedJobId(node, ctx.nodes ?? [], ctx.config) : preJobId(node);
   const prNumber = fromMatrix ? "${{ matrix.pr.number }}" : PR_NUMBER;
   const prHeadSha = fromMatrix ? "${{ matrix.pr.sha }}" : PR_HEAD_SHA;
   // Which PRs may be a bot's own (rollout.bot_authors): their matrix entries say so.
@@ -777,7 +782,15 @@ export function cronPeriodSeconds(cron: string): number {
 /** quiet_verdicts= anywhere in the graph: the checks the gate reads as verdicts. Off: nothing. */
 function verdictCheckInputs(ctx: EmitContext): Record<string, string> {
   const v = verdictChecksOf(ctx.nodes ?? [], ctx.config);
-  return v ? { "verdict-checks": v.checks.join("\n"), "verdict-app": v.app } : {};
+  // The jobs of every sweep an event starts sit on the PR's head as check runs:
+  // they are the pipeline, not the PR's CI, and the gate leaves them out.
+  const lanes = (ctx.nodes ?? [])
+    .filter((n) => sweepStartEventsOf(n, (ctx.edges ?? []).filter((e) => e.to === n.id)).length > 0)
+    .flatMap((n) => [...sweepOwnJobNames(n), `${sweepJobNamePrefix(n)}*`]);
+  return {
+    ...(v ? { "verdict-checks": v.checks.join("\n"), "verdict-app": v.app } : {}),
+    ...(lanes.length ? { "lane-checks": lanes.join("\n") } : {}),
+  };
 }
 
 function emitSingleGate(ctx: EmitContext, merge: MergeSetting, requiredChecks: string[]): WorkflowJobFragment {
@@ -850,6 +863,9 @@ function emitSingleGate(ctx: EmitContext, merge: MergeSetting, requiredChecks: s
       "policy-path": resolveFile(ctx, node.files.policy),
       "base-branch": ctx.config.repo.base_branch,
       ...verdictCheckInputs(ctx),
+      // A quiet verdict lane with no reviewer lane ahead of it (#66 D): its PRs
+      // carry no bot review, so the scheduled pass also looks for the verdict check.
+      ...((ctx.nodes ?? []).some((n) => quietVerdictsOf(n, ctx.config) && n.attrs.requires_review !== true) ? { "verdict-scan": "true" } : {}),
       ...(ctx.config.identity?.bot_login ? { "bot-login": ctx.config.identity.bot_login } : {}),
       ...(verdictsInput(ctx) ? { verdicts: verdictsInput(ctx)! } : {}),
       ...(requiredChecks.length ? { "required-checks": requiredChecks.join(",") } : {}),
@@ -858,9 +874,8 @@ function emitSingleGate(ctx: EmitContext, merge: MergeSetting, requiredChecks: s
       // An event run evaluates the one PR it is about; a scheduled run (empty
       // here) is the bounded pass over every PR in scope.
       // A nudged gate (quiet verdicts in the graph) also takes the PR as a dispatch input.
-      "pr-number": nudgedGatesOf(ctx.nodes ?? [], ctx.config).some((g) => g.id === node.id)
-        ? "${{ github.event.pull_request.number || inputs.pr }}"
-        : "${{ github.event.pull_request.number }}",
+      // With recheck_on=, the PR of the workflow run that just completed.
+      "pr-number": `\${{ ${gatePrExpr(node, nudgedGatesOf(ctx.nodes ?? [], ctx.config).some((g) => g.id === node.id))} }}`,
       // explain_on= (#52): a sweep's reason for a head it is not deciding yet.
       ...(explainedGatesOf(ctx.nodes ?? []).some((g) => g.id === node.id)
         ? { "waiting-title": "${{ inputs.reason }}", "waiting-sha": "${{ inputs.reason_sha }}" }

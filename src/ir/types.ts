@@ -274,6 +274,8 @@ export interface EmitContext {
   nodeById: (id: string) => HarnessNode | undefined;
   /** Every node of the harness — a handler that must reason about the whole graph. */
   nodes?: HarnessNode[];
+  /** Every edge of the harness. */
+  edges?: HarnessEdge[];
   /** Directory of harness.dot relative to the repo root (e.g. ".github"); prefixes file paths. */
   specDir: string;
   /**

@@ -246,7 +246,10 @@ export function runDoctor(opts: { dot?: string; config?: string }): { checks: Ch
   // wiring existed still passes the PAT and 403s on every candidate — silently,
   // since the gate is a cron job. Catch that here rather than in the Actions tab.
   if (needsChecksPermission(harness, root)) {
-    const gateFiles = files.filter((f) => /\/workflows\/.*\.yml$/.test(f.path) && f.contents.includes("actions/merge-gate"));
+    // (A lane's rule_verdicts= job calls the action too, in a mode that reads no check-runs.)
+    const gateFiles = files.filter(
+      (f) => /\/workflows\/.*\.yml$/.test(f.path) && f.contents.includes("actions/merge-gate") && !f.contents.includes("mode: rule-verdicts"),
+    );
     const onDisk = gateFiles
       .map((f) => join(root, f.path))
       .filter((p) => existsSync(p))

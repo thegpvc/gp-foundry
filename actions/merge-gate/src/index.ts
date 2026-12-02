@@ -32,7 +32,7 @@ import {
   filterCandidateNumbers,
   filterEvaluateCandidates,
   awaitingApprover,
-  latestHeadVerdict,
+  latestHeadVerdictDetail,
   openThreads,
   filterCountableVerdicts,
   latestAttemptPerCheck,
@@ -55,7 +55,8 @@ import {
 import { parseVerdictWords, quietVerdictOf, verdictLine, verdictRegexSource, type QuietCheckRunLike, type VerdictWords } from "../../../src/shared/verdicts.js";
 import { commitAuthorOf, inScope, isAgentWritten, isBotWritten, isGitHubSignedBy, type Rollout } from "../../../src/shared/scope.js";
 import { isFresh, requestedAt, type LabelEvent } from "../../../src/shared/rereview.js";
-import { excludeLabelQualifier, reviewedByQualifier, rotatingWindow, searchCandidates, type Candidate } from "../../../src/shared/candidates.js";
+import { decideByRule, parseRules, parseSelected } from "./rules.js";
+import { excludeLabelQualifier, reviewedByQualifier, rotatingWindow, scanVerdictCandidates, searchCandidates, VERDICT_SCAN_CAP, type Candidate } from "../../../src/shared/candidates.js";
 
 interface PolicyFile extends MergePolicy, VerdictTrustPolicy {
   approvalBodyRegex?: string;
@@ -74,6 +75,8 @@ interface PolicyFile extends MergePolicy, VerdictTrustPolicy {
    */
   verdictChecks?: string[];
   verdictApp?: string;
+  /** From the `lane-checks` input: the harness's own lane jobs on a head, which are not CI (see withoutLaneRuns). */
+  laneChecks?: string[];
   /** From the `rereview-label` input: the label that asks for a fresh review and verdict. */
   rereviewLabel?: string;
   /** From the `verdicts` input (not the policy file): the words the default markers are built from. */
@@ -191,6 +194,35 @@ export function classifyGateRun(
 /** Sync form, for a caller that cannot look a run up: a candidate counts as own (the name rule). */
 export function isOwnGateRun(c: Parameters<typeof classifyGateRun>[0], self: GateRun | undefined): boolean {
   return classifyGateRun(c, self) !== "not";
+}
+
+/**
+ * Drop the harness's own lane jobs from a head's check runs (`lane-checks`).
+ *
+ * A sweep that a pull_request event starts runs its jobs — select, rules, carry,
+ * the lane's `<node> #<pr>`, mark, explain — as check runs on the PR's head.
+ * They are the pipeline deciding the PR, not the PR's CI, in every state:
+ *   - in progress or queued, the lane has just posted its verdict and woken the
+ *     gate from inside its own job: counted, the gate would read "CI pending" and
+ *     the PR would wait for the cron;
+ *   - cancelled (a newer push superseded the run), failed or timed out, the run
+ *     stays on the head and would pin the rollup at failing even after a later
+ *     sweep decided the head;
+ *   - successful, they would turn a head with no CI at all from "unknown" (held
+ *     by require_ci) into "passing".
+ * An entry is an exact job name, or a prefix ending in `*` (the lane's matrix
+ * jobs). Only GitHub Actions check runs qualify: a job is always written by the
+ * `github-actions` app, so another app's check of the same name is left in.
+ */
+export function withoutLaneRuns<T extends { name?: string | null; app?: { slug?: string | null } | null }>(runs: T[], laneChecks: string[] | undefined): T[] {
+  if (!laneChecks?.length) return runs;
+  const exact = new Set(laneChecks.filter((n) => !n.endsWith("*")));
+  const prefixes = laneChecks.filter((n) => n.endsWith("*")).map((n) => n.slice(0, -1));
+  return runs.filter((c) => {
+    if (c.app?.slug !== CHECK_APP) return true;
+    const name = c.name ?? "";
+    return !(exact.has(name) || prefixes.some((p) => name.startsWith(p)));
+  });
 }
 
 /** Workflow file per workflow run id, for the life of this action run. */
@@ -511,6 +543,9 @@ export async function gatherFacts(
   // earlier run of the gate cancelled by a newer event would otherwise read as
   // failing CI. Dropped before anything else reads the list (see isOwnGateRun).
   checkRunsRaw = await withoutGateRuns(checkRunsRaw, self, self?.actionsOctokit ?? checksOctokit, owner, repo);
+  // Nor are the jobs of a verdict sweep an event started (`lane-checks`): they sit
+  // on the PR's head while the lane decides it, and after.
+  checkRunsRaw = withoutLaneRuns(checkRunsRaw, policy.laneChecks);
   // Superseded attempts are history: judge only the newest attempt of each check, in
   // both the rollup and the requiredChecks gate below.
   checkRunsRaw = latestAttemptPerCheck(checkRunsRaw);
@@ -581,7 +616,7 @@ export async function gatherFacts(
     }
   }
   const rereviewSince = rereview?.since;
-  const headVerdict = latestHeadVerdict(
+  const headVerdictDetail = latestHeadVerdictDetail(
     reviews
       .filter((r) => r.submitted_at && isFresh(r.submitted_at, rereviewSince))
       .map((r) => ({ at: r.submitted_at!, sha: r.commit_id, author: r.user?.login, authorAssociation: r.author_association, body: r.body })),
@@ -589,6 +624,9 @@ export async function gatherFacts(
     policy,
     markers,
   );
+  const headVerdict = headVerdictDetail?.verdict;
+  // A rule-decided ESCALATE (rule_verdicts=): the clause it restates.
+  const ruleEscalation = headVerdictDetail?.rule;
 
   // A sign-off. Only when the policy has something for it to clear on this head
   // (handoff clauses; with signoff_clears, the reviewer's escalation or an
@@ -632,7 +670,7 @@ export async function gatherFacts(
     }
   }
 
-  return { ...(headCommits ? { headCommits } : {}), number: prNumber, title: pr.title, headSha: pr.head.sha, headRefName: pr.head.ref, baseRefName: pr.base.ref, labels, ciStatus, checkRuns, approvedAt, files, cleanRebase, authorLogin, dependabotUpdateType, reviewThreads, requestedReviewers, changesRequestedBy, escalated: headVerdict === "escalate" || escalationLabel({ labels }, policy) !== undefined, headVerdict, ...(signoff ? { signoff } : {}), ...(signoffUnavailable ? { signoffUnavailable } : {}), ...(rereview ? { rereview } : {}) };
+  return { ...(headCommits ? { headCommits } : {}), number: prNumber, title: pr.title, headSha: pr.head.sha, headRefName: pr.head.ref, baseRefName: pr.base.ref, labels, ciStatus, checkRuns, approvedAt, files, cleanRebase, authorLogin, dependabotUpdateType, reviewThreads, requestedReviewers, changesRequestedBy, escalated: headVerdict === "escalate" || escalationLabel({ labels }, policy) !== undefined, headVerdict, ...(ruleEscalation ? { ruleEscalation } : {}), ...(signoff ? { signoff } : {}), ...(signoffUnavailable ? { signoffUnavailable } : {}), ...(rereview ? { rereview } : {}) };
 }
 
 /** Open PRs on branch-prefix (or, when the dependabot lane is on, dependabot/) branches targeting base, oldest first. */
@@ -830,6 +868,11 @@ export function renderCheckOutput(_decision: MergeDecision, facts: PullRequestFa
       ? `${escalateWord}, signed off by @${facts.signoff!.person} on \`${facts.signoff!.sha.slice(0, 7)}\`: the reviewer escalated this head to a person, and a person approved it. The reviewer's reasons are in its review.`
       : "",
     signedOff.length > handoffsSigned.length ? `Escalation label \`${escalationLabel(facts, policy)}\` signed off by @${facts.signoff!.person} on \`${facts.signoff!.sha.slice(0, 7)}\`.` : "",
+    // #65: the path / size rule the head was escalated for, answered with the escalation.
+    verdict.clearedWithEscalation.length
+      ? `${verdict.clearedWithEscalation.map((d) => `\`${d.code}\` (${d.reason})`).join(" and ")} cleared by @${facts.signoff!.person}'s sign-off of the escalation: ` +
+        `${verdict.clearedWithEscalation.map((d) => (d.code === "protected-path" ? "the protected-path rule" : "the size rule")).join(" and ")} ${verdict.clearedWithEscalation.length > 1 ? "are" : "is"} what a head is escalated for, and a person has answered it.`
+      : "",
   ]
     .filter(Boolean)
     .join("\n\n");
@@ -1131,6 +1174,8 @@ export async function runHybridGate(opts: {
    * head and only while it has no verdict.
    */
   waiting?: Waiting;
+  /** Scheduled pass: also list the PRs whose head carries a quiet verdict check (see scanVerdictCandidates). */
+  verdictScan?: boolean;
 }): Promise<{ evaluated: number; written: number; mergedPr: string; publishedPrs?: number[] }> {
   const { octokit, checksOctokit, owner, repo, checkName, rollout } = opts;
   if (opts.policy.noVerdictConclusion !== undefined && opts.policy.noVerdictConclusion !== "failure" && opts.policy.noVerdictConclusion !== "neutral") {
@@ -1210,6 +1255,21 @@ export async function runHybridGate(opts: {
       // Verdicts reach the gate through the review event regardless.
       core.notice(`could not search for the PRs to evaluate (${(e as Error).message}) — nothing evaluated this tick; the next tick tries again`);
       return { evaluated: 0, written: 0, mergedPr: "" };
+    }
+    // verdict-scan (#66 D): a head whose only verdict is quiet (a check run) has no
+    // bot review for that search to find. Also list the PRs whose head carries a
+    // verdict check. Best effort: a failed scan leaves the search's candidates.
+    if (opts.verdictScan && base.verdictChecks?.length && base.verdictApp) {
+      try {
+        const scan = await scanVerdictCandidates((q, v) => octokit.graphql(q, v), { owner, repo, base: opts.baseBranch, checks: base.verdictChecks, app: base.verdictApp });
+        const known = new Set(found.map((c) => c.number));
+        const extra = scan.candidates.filter((c) => !known.has(c.number));
+        if (scan.truncated) core.notice(`more than ${VERDICT_SCAN_CAP} open PRs: the scan for quiet verdicts read the ${VERDICT_SCAN_CAP} most recently changed`);
+        if (extra.length) core.info(`${extra.length} more open PR(s) carry a quiet verdict on their head`);
+        found = [...found, ...extra].sort((a, b) => a.number - b.number);
+      } catch (e) {
+        core.notice(`could not scan for PRs with a quiet verdict (${(e as Error).message}) — evaluating the reviewed ones only this tick`);
+      }
     }
     prs = windowOfInScope(found.map((c) => ({ number: c.number, draft: c.draft, user: { login: c.author, type: c.authorType }, labels: c.labels.map((name) => ({ name })) })));
     core.info(`${found.length} open PR(s) reviewed by ${botLogin}; evaluating ${prs.length} this tick`);
@@ -1450,6 +1510,43 @@ export async function run(): Promise<void> {
     const branchPrefixInput = core.getInput("branch-prefix");
     const dryRun = core.getInput("dry-run") === "true";
 
+    // rule-verdicts (#66): not a gate run. Which of the heads a verdict lane
+    // selected does the policy already decide? Reads and reports; see rules.ts.
+    if (core.getInput("mode").trim() === "rule-verdicts") {
+      if (core.getInput("merge").trim()) throw new Error(`set merge or mode, not both (got mode="rule-verdicts" with merge)`);
+      const rules = parseRules(core.getInput("rules"));
+      const selected = parseSelected(core.getInput("prs"));
+      // The workflow checks the policy out from the base branch. Until the harness
+      // is merged there is none: nothing is decided by rule, the lane's agent decides.
+      let rulePolicy: PolicyFile | undefined;
+      if (existsSync(policyPath)) rulePolicy = loadPolicy(policyPath);
+      else core.notice(`merge-gate: no policy at ${policyPath} on the base branch yet — no verdict is decided by rule`);
+      const octokit = github.getOctokit(token);
+      const { owner, repo } = github.context.repo;
+      const { decided, remaining } = await decideByRule(
+        selected,
+        rulePolicy,
+        rules,
+        {
+          head: async (number) => {
+            const pr = (await octokit.rest.pulls.get({ owner, repo, pull_number: number })).data;
+            return { sha: pr.head.sha, state: pr.state };
+          },
+          files: async (number) =>
+            (await octokit.paginate(octokit.rest.pulls.listFiles, { owner, repo, pull_number: number, per_page: 100 })).map((f) => ({
+              path: f.filename,
+              additions: f.additions,
+              deletions: f.deletions,
+              ...(f.previous_filename ? { previousPath: f.previous_filename } : {}),
+            })),
+        },
+        (msg) => core.info(msg),
+      );
+      core.setOutput("rule-decided", JSON.stringify(decided));
+      core.setOutput("rule-remaining", JSON.stringify(remaining));
+      return;
+    }
+
     // The single gate reads its policy from the BASE branch. On the PR that adds
     // the harness the base has none yet: an event run there has nothing to judge
     // by, which is not a failure of that PR. (A scheduled run still fails loudly.)
@@ -1472,6 +1569,8 @@ export async function run(): Promise<void> {
       policy.verdictChecks = verdictChecksInput.split(/\n/).map((s) => s.trim()).filter(Boolean);
       policy.verdictApp = verdictAppInput;
     }
+    const laneChecksInput = core.getInput("lane-checks");
+    if (laneChecksInput.trim()) policy.laneChecks = laneChecksInput.split(/\n/).filter((s) => s.trim());
     const rereviewInput = core.getInput("rereview-label").trim();
     if (rereviewInput) policy.rereviewLabel = rereviewInput;
     const verdictsInput = core.getInput("verdicts").trim();
@@ -1552,6 +1651,7 @@ export async function run(): Promise<void> {
         rotation: Math.floor(Date.now() / (1000 * (parseInt(core.getInput("rotation-period-seconds"), 10) || 300))),
         self: gateRunFromEnv(),
         waiting: waitingFromInputs(core.getInput("waiting-title"), core.getInput("waiting-sha")),
+        verdictScan: core.getInput("verdict-scan").trim() === "true",
       });
       core.setOutput("evaluated", String(r.evaluated));
       core.setOutput("checks-written", String(r.written));

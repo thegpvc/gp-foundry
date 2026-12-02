@@ -36,7 +36,7 @@ interface FakePr {
   verdict?: "APPROVE" | "REQUEST_CHANGES";
   user?: string;
   state?: string;
-  ci?: "success" | "in_progress";
+  ci?: "success" | "in_progress" | "none";
   /** pulls.get throws this many more times. */
   failReads?: number;
   /** More check runs on the current head (other workflows' jobs, the gate's own job). */
@@ -62,6 +62,7 @@ class World {
   order: string[] = [];
   /** Workflow file per workflow run id (actions.getWorkflowRun); unmapped: the read fails. */
   workflowOf: Record<string, string> = {};
+  failScan = false;
   failSearch = false;
   /** The search honours `-label:"…"` (real GitHub does); off, only the gate's own scope test filters. */
   honourLabelExclusion = true;
@@ -147,6 +148,30 @@ class World {
             },
           };
         }
+        if (query.includes("pullRequests(states: OPEN")) {
+          w.count("graphql.scan");
+          if (w.failScan) throw new Error("scan failed");
+          const open = [...w.prs.values()].filter((p) => (p.state ?? "open") === "open");
+          const start = vars.cursor ? Number(vars.cursor) : 0;
+          return {
+            repository: {
+              pullRequests: {
+                pageInfo: { hasNextPage: start + 50 < open.length, endCursor: String(start + 50) },
+                nodes: open.slice(start, start + 50).map((p) => ({
+                  number: p.number,
+                  headRefOid: sha(p.number, p.head),
+                  baseRefName: "main",
+                  isDraft: !!p.draft,
+                  updatedAt: "2026-11-16T00:00:00Z",
+                  author: { __typename: (p.user ?? BOT).endsWith("[bot]") ? "Bot" : "User", login: p.user ?? BOT },
+                  labels: { nodes: p.labels.map((name) => ({ name })) },
+                  reviewRequests: { totalCount: 0 },
+                  commits: { nodes: [{ commit: { oid: sha(p.number, p.head), checkSuites: { nodes: (p.extra ?? []).filter((c) => c.name === vars.check).map((c) => ({ app: { slug: c.app } })) } } }] },
+                })),
+              },
+            },
+          };
+        }
         w.count("graphql.other");
         return { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] }, reviewDecision: null } } };
       },
@@ -214,7 +239,7 @@ class World {
               .filter((c) => c.sha === ref)
               .map((c) => ({ id: c.id, name: c.name, status: c.status, conclusion: c.conclusion, app: { slug: c.app }, output: c.output }));
             const extra = (pr?.extra ?? []).map((c, i) => ({ id: 1000 + i, ...c, app: { slug: c.app ?? "github-actions" }, output: c.output ?? {} }));
-            const all = [ci, ...extra, ...gate];
+            const all = [...(pr?.ci === "none" ? [] : [ci]), ...extra, ...gate];
             return { check_runs: check_name ? all.filter((c) => c.name === check_name) : all };
           }),
           create: call("checks.create", ({ head_sha, name, status, conclusion, output }: any) => {
@@ -249,7 +274,7 @@ const POLICY = {
 let run = 0;
 function tick(
   w: World,
-  opts: { prNumber?: number; budgetSeconds?: number; merge?: "off" | "agent-only"; rotation?: number; rollout?: { skipLabel?: string; authors?: string[] }; rereview?: boolean; quiet?: boolean; self?: { runId?: string; jobCheckName?: string }; waiting?: { title: string; sha: string } } = {},
+  opts: { prNumber?: number; budgetSeconds?: number; merge?: "off" | "agent-only"; rotation?: number; rollout?: { skipLabel?: string; authors?: string[] }; rereview?: boolean; quiet?: boolean; scan?: boolean; lanes?: string[]; self?: { runId?: string; jobCheckName?: string }; waiting?: { title: string; sha: string } } = {},
 ) {
   const o = w.octokit();
   const before = w.total();
@@ -258,7 +283,7 @@ function tick(
     checksOctokit: o,
     owner: "o",
     repo: "r",
-    policy: { ...POLICY, ...(opts.rereview ? { rereviewLabel: "re-review" } : {}), ...(opts.quiet ? { verdictChecks: [QUIET_CHECK], verdictApp: QUIET_APP } : {}) },
+    policy: { ...POLICY, ...(opts.rereview ? { rereviewLabel: "re-review" } : {}), ...(opts.quiet ? { verdictChecks: [QUIET_CHECK], verdictApp: QUIET_APP } : {}), ...(opts.lanes ? { laneChecks: opts.lanes } : {}) },
     checkName: CHECK,
     checkApp: APP,
     baseBranch: "main",
@@ -272,6 +297,7 @@ function tick(
     rotation: opts.rotation ?? run++,
     now: () => w.clock,
     ...(opts.waiting ? { waiting: opts.waiting } : {}),
+    ...(opts.scan ? { verdictScan: true } : {}),
   }).then((r) => ({ ...r, calls: w.total() - before }));
 }
 
@@ -801,11 +827,96 @@ describe("the gate's job shares its node's name: its own runs are told apart by 
   });
 });
 
+describe("lane-checks: the jobs of an event-started verdict sweep on the head are not CI (#66)", () => {
+  const LANES = ["approver select", "approver rules", "approver carry", "approver mark", "approver explain", "approver #*"];
+  const job = (name: string, status: string, conclusion: string | null, app?: string) => ({ name, status, conclusion, ...(app ? { app } : {}) });
+
+  it("the lane has posted its verdict and woken the gate while its own job is still in progress: the gate does not hold on it", async () => {
+    const w = new World();
+    w.add({ number: 1, reviewed: true, verdict: "APPROVE" });
+    // The sequence: verdict posted from inside `approver #1`, gate dispatched; the lane job and its mark job have not finished.
+    w.prs.get(1)!.extra = [job("approver select", "completed", "success"), job("approver #1", "in_progress", null), job("approver mark", "queued", null)];
+    await tick(w, { prNumber: 1 });
+    expect(current(w, 1, "success")).toBe(false); // without the list: CI reads as pending
+    await tick(w, { prNumber: 1, lanes: LANES });
+    expect(current(w, 1, "success")).toBe(true);
+  });
+
+  it("a cancelled, failed or timed-out lane job from a superseded run does not pin the rollup at failing", async () => {
+    for (const conclusion of ["cancelled", "failure", "timed_out"]) {
+      const w = new World();
+      w.add({ number: 1, reviewed: true, verdict: "APPROVE" });
+      w.prs.get(1)!.extra = [job("approver #1", "completed", conclusion), job("approver select", "completed", conclusion)];
+      await tick(w, { prNumber: 1 });
+      expect(current(w, 1, "success")).toBe(false);
+      await tick(w, { prNumber: 1, lanes: LANES });
+      expect(current(w, 1, "success")).toBe(true);
+    }
+  });
+
+  it("the lane's successful jobs are not CI having passed: a head with no other check stays held by require_ci", async () => {
+    const w = new World();
+    w.add({ number: 1, reviewed: true, verdict: "APPROVE", ci: "none" });
+    w.prs.get(1)!.extra = [job("approver select", "completed", "success"), job("approver #1", "completed", "success"), job("approver mark", "completed", "success")];
+    // Without the list those three read as "CI passing"…
+    await tick(w, { prNumber: 1 });
+    expect(current(w, 1, "success")).toBe(true);
+    // …with it the head has no CI at all, which require_ci does not accept.
+    const held = new World();
+    held.add({ number: 1, reviewed: true, verdict: "APPROVE", ci: "none" });
+    held.prs.get(1)!.extra = w.prs.get(1)!.extra;
+    await tick(held, { prNumber: 1, lanes: LANES });
+    expect(current(held, 1, "success")).toBe(false);
+  });
+
+  it("real CI still counts, and so does a check of a lane's name that another app wrote", async () => {
+    const w = new World();
+    w.add({ number: 1, reviewed: true, verdict: "APPROVE", ci: "in_progress" });
+    await tick(w, { prNumber: 1, lanes: LANES });
+    expect(current(w, 1, "success")).toBe(false);
+    const other = new World();
+    other.add({ number: 1, reviewed: true, verdict: "APPROVE" });
+    other.prs.get(1)!.extra = [job("approver #1", "completed", "failure", "some-ci-app")];
+    await tick(other, { prNumber: 1, lanes: LANES });
+    expect(current(other, 1, "success")).toBe(false);
+  });
+});
+
 describe("quiet_verdicts: a verdict delivered as a check run", () => {
   // After the fake head commit (11-15), before the fake clock.
   const T = (h: number) => `2026-11-16T${String(h).padStart(2, "0")}:00:00Z`;
   const quiet = (word: string, at: string, over: object = {}) => ({
     name: QUIET_CHECK, status: "completed", conclusion: "success", app: QUIET_APP, completed_at: at, output: { title: `Verdict: ${word}`, summary: "Looks right." }, ...over,
+  });
+
+  it("verdict-scan (#66 D): the scheduled pass finds a PR whose only verdict is quiet, with no bot review on it", async () => {
+    const w = new World();
+    w.add({ number: 1 }); // never reviewed: the reviewed-by search does not return it
+    w.add({ number: 2 }); // no verdict at all: not a candidate
+    w.add({ number: 3 }); // a check of that name from another app is not a verdict
+    w.prs.get(1)!.extra = [{ ...quiet("APPROVE", T(10)), head_sha: w.headSha(1) }];
+    w.prs.get(3)!.extra = [{ ...quiet("APPROVE", T(10), { app: "someone-else" }), head_sha: w.headSha(3) }];
+    // Off: the pass cannot see it.
+    expect((await tick(w, { quiet: true })).evaluated).toBe(0);
+    expect(w.calls["graphql.scan"]).toBeUndefined();
+    // On: one scan beside the search, and only the PR with the App's verdict is evaluated.
+    const t = await tick(w, { quiet: true, scan: true });
+    expect(w.calls["graphql.scan"]).toBe(1);
+    expect(t.evaluated).toBe(1);
+    expect(current(w, 1, "success")).toBe(true);
+    expect(w.result(2)).toBeUndefined();
+    expect(w.result(3)).toBeUndefined();
+  });
+
+  it("verdict-scan: a failed scan leaves the reviewed PRs to the pass; it is not asked for on a run for one PR", async () => {
+    const w = new World();
+    w.add({ number: 1, reviewed: true, verdict: "APPROVE" });
+    w.failScan = true;
+    expect((await tick(w, { quiet: true, scan: true })).evaluated).toBe(1);
+    w.failScan = false;
+    const scans = w.calls["graphql.scan"] ?? 0;
+    await tick(w, { quiet: true, scan: true, prNumber: 1 });
+    expect(w.calls["graphql.scan"] ?? 0).toBe(scans);
   });
 
   it("a head with only a quiet APPROVE gets its result — and a rerun of the gate changes nothing", async () => {

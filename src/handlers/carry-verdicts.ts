@@ -1,0 +1,238 @@
+/**
+ * carry_verdicts= (#66 F): the `<node>_carry` job of a verdict lane.
+ *
+ * A rebase, or a merge from the base branch, gives a pull request a new head
+ * without changing what the pull request itself changes. The lane's verdict on
+ * the old head was a verdict on that change, so this job restates it on the new
+ * head — as a review, or as the check run a quiet verdict is — and the agent is
+ * not run there. It runs after the select job (and after the rules job, when
+ * rule_verdicts= is on: rules decide first) and hands the lane the heads left.
+ *
+ * "Unchanged" is a hash (sha256) of the pull request's own diff:
+ *   - the base branch's NAME, so a retarget never carries; then
+ *   - GitHub's diff of the head against its merge base with the base branch
+ *     (`compare/<base>...<head>`), with each `index <blob>..<blob>` line removed
+ *     and each hunk header reduced to `@@` — so blob ids, line positions and the
+ *     hunk's section heading do not count. File names, modes, renames and every
+ *     context, added and removed line do. Commits (their number, ids, messages,
+ *     authors) are not in a diff at all.
+ * A rebase that changes a line the diff shows as context changes the hash, and
+ * the agent decides.
+ *
+ * Trust. The new head's hash is computed here, from the API, by this script —
+ * nothing is checked out. The earlier verdict and the hash it recorded count
+ * only as the harness's own identity wrote them: a review by identity.bot_login
+ * carrying this lane's posted marker, whose LAST verdict-diff marker (the post
+ * step appends it after everything an agent wrote) names the hash; or the
+ * lane's verdict check run from the harness App, whose external_id names it.
+ * Nothing a PR author can write supplies either.
+ *
+ * Only the lane's most recent verdict on an earlier head is carried, whatever
+ * it says. Every doubt leaves the head to the agent: no earlier verdict, no
+ * hash on it, a different hash, a diff that cannot be read or is too large, a
+ * head that moved, a pending re-review request, an earlier head whose checks
+ * cannot be read. A carried verdict records the same hash, so it carries again.
+ */
+import type { EmitContext, StepSpec, WorkflowJobFragment } from "../ir/types.js";
+import { QUIET_CHECK_JQ, QUIET_TITLE_PREFIX, VERDICT_PREFIX } from "../shared/verdicts.js";
+import {
+  CARRIED_MARKER_PREFIX,
+  DEFAULT_POST_MARKER,
+  POSTED_MARKER_PREFIX,
+  VERDICT_DIFF_EXTERNAL_ID_SEP,
+  VERDICT_DIFF_MARKER_PREFIX,
+  carriesVerdicts,
+  carryInputJobId,
+  carryJobId,
+  parsePostMarker,
+  quietVerdictsOf,
+  verdictLinesOf,
+} from "./attrs.js";
+import { DISPATCH_FN, postDispatchParts } from "./post-review.js";
+import { appTokenStep, runStep, tokenExpr } from "./steps.js";
+
+/** GitHub's compare diff covers at most this many files; at or past it the diff is not trusted to be whole. */
+export const CARRY_MAX_FILES = 300;
+
+/** How many earlier commits of a PR are looked at for a quiet verdict (force-pushed-away heads and current commits). */
+export const CARRY_MAX_EARLIER = 30;
+
+const EARLIER_HEADS_QUERY =
+  "query($o: String!, $r: String!, $n: Int!) { repository(owner: $o, name: $r) { pullRequest(number: $n) {" +
+  " timelineItems(itemTypes: [HEAD_REF_FORCE_PUSHED_EVENT], last: 10) { nodes { ... on HeadRefForcePushedEvent { beforeCommit { oid } } } }" +
+  " commits(last: 20) { nodes { commit { oid } } } } } }";
+
+export function emitSweepCarry(ctx: EmitContext): WorkflowJobFragment | undefined {
+  const node = ctx.node;
+  if (!carriesVerdicts(node, ctx.config)) return undefined;
+  const input = carryInputJobId(node, ctx.nodes ?? []);
+  const quiet = quietVerdictsOf(node, ctx.config);
+  const { targets, quietGates } = postDispatchParts(ctx);
+  const dispatching = targets.length > 0 || (quiet !== undefined && quietGates.length > 0);
+  const writesWithGithubToken = tokenExpr(ctx) === "${{ github.token }}";
+  let marker = DEFAULT_POST_MARKER;
+  try {
+    marker = parsePostMarker(node);
+  } catch {
+    // malformed: validate() reports it
+  }
+
+  const steps: StepSpec[] = [];
+  const app = appTokenStep(ctx, { "pull-requests": "write", ...(quiet ? { checks: "write" as const } : {}) });
+  if (app) steps.push(app);
+  steps.push(
+    runStep({
+      id: "carry",
+      name: "Carry verdicts across an unchanged diff",
+      env: {
+        // Reads with the job's own token; the verdict is written with the lane's.
+        GH_TOKEN: "${{ github.token }}",
+        POST_TOKEN: tokenExpr(ctx),
+        PRS: `\${{ needs.${input}.outputs.prs }}`,
+        NODE: node.id,
+        BOT_LOGIN: ctx.config.identity?.bot_login ?? "",
+        VERDICT_LINES: verdictLinesOf(ctx.config),
+        POST_MARKER: marker,
+        POSTED_PREFIX: POSTED_MARKER_PREFIX,
+        DIFF_PREFIX: VERDICT_DIFF_MARKER_PREFIX,
+        DIFF_EXT_SEP: VERDICT_DIFF_EXTERNAL_ID_SEP,
+        CARRIED_PREFIX: CARRIED_MARKER_PREFIX,
+        MAX_FILES: String(CARRY_MAX_FILES),
+        ...(quiet
+          ? { QUIET_LINES: quiet.lines, VERDICT_CHECK: quiet.check, BOT_APP: quiet.app, MAX_EARLIER: String(CARRY_MAX_EARLIER), EARLIER_HEADS_QUERY }
+          : {}),
+        ...(targets.length ? { DISPATCH_TARGETS: targets.join("\n") } : {}),
+        ...(quiet && quietGates.length ? { QUIET_GATES: quietGates.join("\n") } : {}),
+        ...(dispatching ? { DISPATCH_TOKEN: "${{ github.token }}", BASE_BRANCH: ctx.config.repo.base_branch } : {}),
+      },
+      run: [
+        `set -euo pipefail`,
+        `# carry_verdicts: a head whose diff is the one this lane's latest verdict was`,
+        `# given on gets that verdict restated, and no agent run. Everything else, and`,
+        `# every doubt, goes to the agent — with the hash its verdict will record.`,
+        `PRS="\${PRS:-[]}"`,
+        `OUT='[]'`,
+        `ERR=$(mktemp)`,
+        `PAYLOAD=$(mktemp)`,
+        ...(dispatching ? DISPATCH_FN.trimEnd().split("\n") : []),
+        `keep() { # <hash or ""> — this head is the agent's`,
+        `  OUT=$(jq -c --argjson n "$NUM" --arg h "$1" --argjson all "$PRS" '. + [$all[] | select(.number == $n) | . + (if $h == "" then {} else {diff_hash: $h} end)]' <<< "$OUT")`,
+        `}`,
+        `while read -r NUM SHA SINCE; do`,
+        `  [ -n "$NUM" ] || continue`,
+        `  [ "$SINCE" = "-" ] && SINCE=""`,
+        `  export SHA`,
+        `  # The PR as it is now: a head that moved since it was selected is not this one.`,
+        `  PR_JSON=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUM" 2> /dev/null) || { echo "#$NUM: could not read the pull request — left to the agent"; keep ""; continue; }`,
+        `  STATE=$(jq -r '.state // ""' <<< "$PR_JSON"); HEAD=$(jq -r '.head.sha // ""' <<< "$PR_JSON")`,
+        `  BASE_SHA=$(jq -r '.base.sha // ""' <<< "$PR_JSON"); BASE_REF=$(jq -r '.base.ref // ""' <<< "$PR_JSON")`,
+        `  FILES=$(jq -r '.changed_files // 0' <<< "$PR_JSON")`,
+        `  if [ "$STATE" != "open" ] || [ "$HEAD" != "$SHA" ] || [ -z "$BASE_SHA" ] || [ -z "$BASE_REF" ]; then`,
+        `    echo "#$NUM: the head moved (or the PR closed) since it was selected — left to the agent"; keep ""; continue`,
+        `  fi`,
+        `  if [ "$FILES" -ge "$MAX_FILES" ]; then echo "#$NUM: $FILES changed files — too many for a whole diff, so no hash; left to the agent"; keep ""; continue; fi`,
+        `  # The PR's own diff: the head against its merge base with the base branch.`,
+        `  if ! DIFF=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BASE_SHA...$SHA" -H "Accept: application/vnd.github.diff" 2> /dev/null) || [ -z "$DIFF" ]; then`,
+        `    echo "#$NUM: could not read the diff (unreadable, empty or too large) — left to the agent"; keep ""; continue`,
+        `  fi`,
+        `  # Blob ids, hunk positions and hunk headings are dropped; the base branch's name is counted.`,
+        `  HASH=$({ printf '%s\\n' "$BASE_REF"; printf '%s\\n' "$DIFF" | sed -E -e '/^index [0-9a-f]+\\.\\.[0-9a-f]+/d' -e 's/^@@ -[0-9,]+ \\+[0-9,]+ @@.*$/@@/'; } | sha256sum | cut -d' ' -f1)`,
+        `  if [ -n "$SINCE" ]; then echo "#$NUM: a re-review was requested — a fresh verdict is the answer; left to the agent"; keep "$HASH"; continue; fi`,
+        `  # This lane's verdict reviews, by the harness's own login. The hash is the LAST`,
+        `  # verdict-diff marker in the body: the post step appends it after the agent's text.`,
+        `  if ! MINE=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUM/reviews?per_page=100" --paginate --jq '`,
+        `      .[] | select(.user.login == env.BOT_LOGIN) | (.body // "") as $b`,
+        `      | select($b | contains(env.POSTED_PREFIX + env.NODE + ":"))`,
+        `      | ($b | gsub("<!--[\\\\s\\\\S]*?-->"; "") | split("\\n") | map(gsub("^\\\\s+|\\\\s+$"; "")) | map(select(length > 0)) | (last // "")) as $line`,
+        `      | select(env.VERDICT_LINES | split("\\n") | any(.[]; . == $line))`,
+        `      | [(.submitted_at // ""), (.commit_id // ""), $line, ($b | split(env.DIFF_PREFIX + env.NODE + ":") | if length > 1 then (last | .[0:64]) else "" end)] | @tsv'); then`,
+        `    echo "#$NUM: could not read its reviews — left to the agent"; keep "$HASH"; continue`,
+        `  fi`,
+        ...(quiet
+          ? [
+              `  # …and its quiet verdicts: check runs from the harness App on the PR's earlier`,
+              `  # heads (those a force push replaced, and the commits under this one).`,
+              `  if ! EARLIER=$(gh api graphql -f query="$EARLIER_HEADS_QUERY" -f o="\${GITHUB_REPOSITORY%%/*}" -f r="\${GITHUB_REPOSITORY#*/}" -F n="$NUM" --jq '`,
+              `      .data.repository.pullRequest | [(.timelineItems.nodes[] | .beforeCommit.oid?), (.commits.nodes[] | .commit.oid)] | map(select(. != null and . != env.SHA)) | unique | .[]' 2> /dev/null); then`,
+              `    echo "#$NUM: could not read the PR's earlier heads — left to the agent"; keep "$HASH"; continue`,
+              `  fi`,
+              `  DOUBT=""`,
+              `  for C in $(head -n "$MAX_EARLIER" <<< "$EARLIER"); do`,
+              `    case "$C" in *[!0-9a-f]*|"") continue ;; esac`,
+              `    if ! Q=$(C="$C" SINCE="" gh api "repos/$GITHUB_REPOSITORY/commits/$C/check-runs?check_name=$(jq -rn --arg n "$VERDICT_CHECK" '$n | @uri')&filter=all&per_page=100" --paginate --jq '`,
+              `        .check_runs[] | select(${QUIET_CHECK_JQ})`,
+              `        | [(.completed_at // ""), env.C, ("${VERDICT_PREFIX} " + (.output.title | ltrimstr("${QUIET_TITLE_PREFIX}"))), ((.external_id // "") | split(env.DIFF_EXT_SEP) | if length > 1 then last else "" end)] | @tsv' 2> /dev/null); then`,
+              `      DOUBT=1; break`,
+              `    fi`,
+              `    if [ -n "$Q" ]; then MINE+=$'\\n'"$Q"; fi`,
+              `  done`,
+              `  if [ -n "$DOUBT" ]; then echo "#$NUM: could not read the checks of an earlier head — left to the agent"; keep "$HASH"; continue; fi`,
+            ]
+          : []),
+        `  # Already decided here (an overlapping run): nothing to carry, and no agent either.`,
+        `  if awk -F'\\t' -v s="$SHA" '$2 == s { f = 1 } END { exit !f }' <<< "$MINE"; then echo "#$NUM: $NODE has already posted on $SHA"; continue; fi`,
+        `  # The most recent verdict, whatever it says — and only that one.`,
+        `  LATEST=$(grep . <<< "$MINE" | sort -t$'\\t' -k1,1 | tail -n 1 || true)`,
+        `  if [ -z "$LATEST" ]; then echo "#$NUM: no earlier verdict by $NODE — left to the agent"; keep "$HASH"; continue; fi`,
+        `  IFS=$'\\t' read -r _AT OLD LINE OLD_HASH <<< "$LATEST"`,
+        `  if ! [[ "$OLD" =~ ^[0-9a-f]{7,64}$ ]] || ! [[ "\${OLD_HASH:-}" =~ ^[0-9a-f]{64}$ ]]; then`,
+        `    echo "#$NUM: the latest verdict by $NODE recorded no diff hash — left to the agent"; keep "$HASH"; continue`,
+        `  fi`,
+        `  if [ "$OLD_HASH" != "$HASH" ]; then echo "#$NUM: the diff has changed since the verdict on $OLD — left to the agent"; keep "$HASH"; continue; fi`,
+        `  # The verdict line is taken from the configured lines, not from what was read.`,
+        `  if ! grep -qxF -- "$LINE" <<< "$VERDICT_LINES"; then keep "$HASH"; continue; fi`,
+        `  TEXT="Carried from commit $OLD because the diff is unchanged: this pull request changes exactly what it changed at that commit, so the verdict $NODE gave there stands for this head. No agent reviewed this head."`,
+        `  STAMP="$DIFF_PREFIX$NODE:$HASH -->"`,
+        ...(quiet
+          ? [
+              `  if grep -qxF -- "$LINE" <<< "$QUIET_LINES"; then`,
+              `    # A quiet verdict stays quiet: the same check run the post step would write.`,
+              `    jq -n --arg name "$VERDICT_CHECK" --arg sha "$SHA" --arg ext "gp-foundry:verdict:$NODE:$SHA$DIFF_EXT_SEP$HASH" \\`,
+              `      --arg title "${QUIET_TITLE_PREFIX}\${LINE#"${VERDICT_PREFIX} "}" --arg summary "$TEXT" \\`,
+              `      '{name: $name, head_sha: $sha, status: "completed", conclusion: "success", external_id: $ext, output: {title: $title, summary: $summary}}' > "$PAYLOAD"`,
+              `    if GH_TOKEN="$POST_TOKEN" gh api --method POST "repos/$GITHUB_REPOSITORY/check-runs" --input "$PAYLOAD" > /dev/null 2> "$ERR"; then`,
+              `      echo "#$NUM: carried $LINE from $OLD to $SHA as the check '$VERDICT_CHECK' — the agent is not run on this head"`,
+              ...(dispatching ? [`      PR=$NUM; dispatch_to "\${QUIET_GATES:-}"; dispatch_to "\${DISPATCH_TARGETS:-}"`] : []),
+              `    else`,
+              `      echo "::warning::#$NUM: could not carry the verdict as a check ($(head -c 200 "$ERR" | tr '\\n\\r' '  ')) — left to the agent"`,
+              `      keep "$HASH"`,
+              `    fi`,
+              `    continue`,
+              `  fi`,
+            ]
+          : []),
+        `  HEADING="\${POST_MARKER//<n>/$NUM}"`,
+        `  HEADING="\${HEADING//<sha>/$SHA}"`,
+        `  printf '%s\\n\\n### Verdict carried\\n\\n%s\\n\\n%s\\n\\n%s%s:%s -->\\n%s%s:%s -->\\n%s' \\`,
+        `    "$HEADING" "$TEXT" "$LINE" "$POSTED_PREFIX" "$NODE" "$SHA" "$CARRIED_PREFIX" "$NODE" "$OLD" "$STAMP" \\`,
+        `    | jq -Rs --arg sha "$SHA" '{commit_id: $sha, event: "COMMENT", body: .}' > "$PAYLOAD"`,
+        `  if GH_TOKEN="$POST_TOKEN" gh api --method POST "repos/$GITHUB_REPOSITORY/pulls/$NUM/reviews" --input "$PAYLOAD" > /dev/null 2> "$ERR"; then`,
+        `    echo "#$NUM: carried $LINE from $OLD to $SHA — the agent is not run on this head"`,
+        ...(targets.length ? [`    PR=$NUM; dispatch_to "$DISPATCH_TARGETS"`] : []),
+        `  else`,
+        `    echo "::warning::#$NUM: could not post the carried verdict ($(head -c 200 "$ERR" | tr '\\n\\r' '  ')) — left to the agent"`,
+        `    keep "$HASH"`,
+        `  fi`,
+        `done < <(jq -r '.[] | "\\(.number) \\(.sha) \\(.since // "-")"' <<< "$PRS")`,
+        `{ echo "prs=$OUT"; echo "count=$(jq 'length' <<< "$OUT")"; } >> "$GITHUB_OUTPUT"`,
+      ].join("\n"),
+    }),
+  );
+
+  return {
+    jobId: carryJobId(node),
+    name: `${node.id} carry verdicts`,
+    displayName: `${node.id} carry`,
+    needs: [input],
+    if: `needs.${input}.outputs.count != '0'`,
+    permissions: {
+      contents: "read",
+      "pull-requests": writesWithGithubToken ? "write" : "read",
+      ...(quiet ? { checks: writesWithGithubToken ? ("write" as const) : ("read" as const) } : {}),
+      ...(dispatching ? { actions: "write" as const } : {}),
+    },
+    timeoutMinutes: 10,
+    outputs: { prs: "${{ steps.carry.outputs.prs }}", count: "${{ steps.carry.outputs.count }}" },
+    steps,
+  };
+}
