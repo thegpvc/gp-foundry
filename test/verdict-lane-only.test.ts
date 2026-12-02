@@ -43,7 +43,7 @@ describe("a verdict lane with no reviewer lane", () => {
     expect(approver.concurrency["cancel-in-progress"]).toBe("${{ github.event_name == 'pull_request' }}");
     expect(Object.keys(approver.jobs)).toEqual(["approver_select", "approver_rules", "approver", "approver_mark", "approver_explain"]);
     const select = approver.jobs.approver_select.steps.find((s: any) => s.id === "select");
-    expect(select.env.WAIT_FOR).toBe("300 review-bot");
+    expect(select.env.WAIT_FOR).toBe("300 - review-bot");
     const post = approver.jobs.approver.steps.find((s: any) => s.name === "Post the review");
     expect(post.env.VERDICT_CHECK).toBe("gp-foundry/verdict (approver)");
     // The only agent step is in the lane, which runs on what the rules job left.

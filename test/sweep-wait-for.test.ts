@@ -103,6 +103,8 @@ describe("parsing", () => {
       { name: "review-bot", graceSeconds: 90 },
       { name: "lint / eslint", graceSeconds: 300 },
     ]);
+    expect(parseWaitFor(node("review-bot@Review-App?300, lint"))).toEqual([{ name: "review-bot", graceSeconds: 300, app: "review-app" }, { name: "lint", graceSeconds: 90 }]);
+    expect(() => parseWaitFor(node("review-bot@not an app"))).toThrow(/not an app slug/);
   });
   it("rejects what a sweep cannot wait on", () => {
     expect(() => parseWaitFor(node(""))).toThrow(/non-empty/);
@@ -121,7 +123,8 @@ describe("the compiled select job", () => {
 
   it("is told the checks, one `<grace> <name>` per line", () => {
     const env = selectStep(D).env;
-    expect(env).toMatchObject({ WAIT_FOR: "300 review-bot\n90 lint", WAIT_SECONDS: "900", WAIT_POLL_SECONDS: "15" });
+    expect(env).toMatchObject({ WAIT_FOR: "300 - review-bot\n90 - lint", WAIT_SECONDS: "900", WAIT_POLL_SECONDS: "15" });
+    expect(selectStep(dot({ approver: 'wait_for="review-bot@Review-App?300"' })).env.WAIT_FOR).toBe("300 review-app review-bot");
   });
 
   it("no longer waits for every check run, the commit status or CI to register", () => {
@@ -181,6 +184,20 @@ describe("the scheduled sweep", () => {
     const s = selectStep(dot({ approver: 'wait_for="3 lint / eslint (20)"' }));
     expect(numbers(runSelect(s, [pr(1, 10)], head(1, [run("3 lint / eslint (20)")])))).toEqual([1]);
     expect(numbers(runSelect(s, [pr(1, 10)], head(1, [run("lint / eslint (20)")])))).toEqual([]);
+  });
+
+  it("name@app: only a run that app wrote satisfies the wait — not a job of that name the PR adds", () => {
+    const s = selectStep(dot({ approver: 'wait_for="review-bot@review-app?300"' }));
+    const forged = { name: "review-bot", status: "completed", app: { slug: "github-actions" } };
+    const real = (status: string) => ({ name: "review-bot", status, app: { slug: "Review-App" } });
+    // The PR's own workflow reports a check of that name: the pinned wait is not satisfied.
+    const r = runSelect(s, [pr(1, 120)], head(1, [forged]));
+    expect(numbers(r)).toEqual([]);
+    expect(r.stdout).toContain("#1: review-bot has not reported yet");
+    expect(numbers(runSelect(s, [pr(1, 120)], head(1, [forged, real("in_progress")])))).toEqual([]);
+    expect(numbers(runSelect(s, [pr(1, 120)], head(1, [forged, real("completed")])))).toEqual([1]);
+    // Unpinned, any app's run of that name satisfies it (documented).
+    expect(numbers(runSelect(step(), [pr(1, 120)], head(1, [forged, run("lint")])))).toEqual([1]);
   });
 
   it("fails closed: check runs that cannot be read leave the head for the next sweep", () => {

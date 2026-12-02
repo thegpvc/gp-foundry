@@ -652,6 +652,8 @@ export interface WaitForSpec {
   name: string;
   /** Seconds, from the PR's last change, after which a check that never appeared is not waited for. */
   graceSeconds: number;
+  /** `name@app`: only a run this app wrote counts. Unpinned: a run of that name from any app. */
+  app?: string;
 }
 
 /** The appear-grace of a wait_for= entry with no `?N`: wait-for-checks' own default, as for gates=. */
@@ -667,7 +669,10 @@ export const WAIT_FOR_SECONDS = 900;
  * of CI is left to the gate. An entry is a check-run name (never a workflow
  * file: a sweep reads check runs), with gates=' `?N`: the seconds a check may
  * take to APPEAR before the sweep stops waiting for it, counted from the PR's
- * last change (default 90, as for gates=). Throws on a malformed value.
+ * last change (default 90, as for gates=). `name@app-slug` counts only a run
+ * that app wrote; an unpinned name is satisfied by a run from ANY app, which
+ * includes a job of that name a pull request adds to its own workflows.
+ * Throws on a malformed value.
  */
 export function parseWaitFor(node: HarnessNode): WaitForSpec[] {
   const raw = node.attrs.wait_for;
@@ -677,8 +682,13 @@ export function parseWaitFor(node: HarnessNode): WaitForSpec[] {
   const out: WaitForSpec[] = [];
   for (const entry of raw.split(",").map((s) => s.trim()).filter(Boolean)) {
     const [rawName, ...options] = entry.split("?");
-    const name = rawName!.trim();
+    // `<name>@<app-slug>` pins who wrote the check, as the merge policy's required_checks does.
+    const full = rawName!.trim();
+    const at = full.lastIndexOf("@");
+    const name = at > 0 ? full.slice(0, at).trim() : full;
+    const app = at > 0 ? full.slice(at + 1).trim() : undefined;
     if (!name) throw new Error(`${where} entry '${entry}' names no check`);
+    if (app !== undefined && !/^[A-Za-z0-9][A-Za-z0-9-]*$/.test(app)) throw new Error(`${where} entry '${entry}': '${app}' is not an app slug (e.g. "${name}@github-actions")`);
     // One line of printable text: it is compared against check-run names in a script's env.
     if (/[\u0000-\u001f\u007f]/.test(name)) throw new Error(`${where} entry '${entry}' is not a single-line check-run name`);
     if (/\.ya?ml$/i.test(name)) {
@@ -688,7 +698,7 @@ export function parseWaitFor(node: HarnessNode): WaitForSpec[] {
       throw new Error(`${where} entry '${entry}' has a bad suffix — expected '?<seconds>' (a whole number >= 1), e.g. "${name}?300"`);
     }
     if (out.some((o) => o.name === name)) throw new Error(`${where} names '${name}' twice`);
-    out.push({ name, graceSeconds: options.length ? Number(options[0]!.trim()) : WAIT_FOR_DEFAULT_GRACE });
+    out.push({ name, graceSeconds: options.length ? Number(options[0]!.trim()) : WAIT_FOR_DEFAULT_GRACE, ...(app ? { app: app.toLowerCase() } : {}) });
   }
   if (!out.length) throw new Error(`${where} has no entries`);
   return out;

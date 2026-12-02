@@ -824,7 +824,8 @@ function emitSweepSelect(ctx: EmitContext): WorkflowJobFragment {
           `  WAITED=""`,
           `  while :; do`,
           `    NAMED=$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/check-runs?per_page=100" --paginate --jq '`,
-          `      .check_runs[] | select((.name // "") as $n | env.WAIT_FOR | split("\\n") | any(.[]; sub("^[0-9]+ "; "") == $n))`,
+          `      .check_runs[] | select((.name // "") as $n | ((.app.slug // "") | ascii_downcase) as $a | env.WAIT_FOR | split("\\n")`,
+          `        | any(.[]; (. / " ") as $w | ($w[2:] | join(" ")) == $n and ($w[1] == "-" or $w[1] == $a)))`,
           `      | [.status, .name] | @tsv') || { echo "#$NUM: could not read check-runs"; continue 2; }`,
           `    PENDING=$(NAMED="$NAMED" awk -v age="$((QUIET + SECONDS))" '`,
           `      BEGIN {`,
@@ -836,7 +837,7 @@ function emitSweepSelect(ctx: EmitContext): WorkflowJobFragment {
           `        }`,
           `      }`,
           `      {`,
-          `        grace = $1; name = substr($0, length($1) + 2)`,
+          `        grace = $1; name = substr($0, length($1) + length($2) + 3)`,
           `        if (name in running) { print name " is still running"; exit }`,
           `        if (!(name in seen) && age < grace + 0) { print name " has not reported yet"; exit }`,
           `      }' <<< "$WAIT_FOR")`,
@@ -907,8 +908,8 @@ function emitSweepSelect(ctx: EmitContext): WorkflowJobFragment {
           ...(gateChecks.length ? { GATE_CHECKS: gateChecks.join("\n") } : {}),
           ...(waitFor.length
             ? {
-                // One "<grace seconds> <check name>" per line.
-                WAIT_FOR: waitFor.map((c) => `${c.graceSeconds} ${c.name}`).join("\n"),
+                // One "<grace seconds> <app slug, or - for any> <check name>" per line.
+                WAIT_FOR: waitFor.map((c) => `${c.graceSeconds} ${c.app ?? "-"} ${c.name}`).join("\n"),
                 WAIT_SECONDS: String(WAIT_FOR_SECONDS),
                 WAIT_POLL_SECONDS: "15",
               }
