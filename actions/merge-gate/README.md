@@ -295,7 +295,9 @@ signoff_clears: [handoff-clauses, agent-escalate]   # optionally also: escalatio
   any sign-off, another App's included, whatever the reviewer's verdict — the
   `APPROVE` row becomes `action_required` / `success` / `success`. Leave them out
   of `handoff_clauses` to keep the backstop. A rule-decided `ESCALATE`
-  (`rule_verdicts=`) is an `ESCALATE` like any other here.
+  (`rule_verdicts=`) is an `ESCALATE` like any other here, and under
+  `handoff_clauses` it too needs a person: another App's approval never clears it
+  (see [Rule-decided verdicts](#rule-decided-verdicts-mode-rule-verdicts)).
 - `escalation-label` — a sign-off also clears an escalation label (`escalationLabels`),
   under the same two conditions as `agent-escalate`: a person's, with no change
   request from anyone after it. Left out, the label holds until it is removed,
@@ -424,9 +426,13 @@ clause itself, so a head this mode does not decide is held all the same.
 the verdict it already trusts (the bot's latest on the head) and only as the last thing in
 the body, where no agent's text can put it. Such an escalation is the clause's own handoff,
 not a reviewer's judgement: when the clause is one of `handoff_clauses`, is failing on the
-head, and a sign-off clears it (`signoff_clears` includes `handoff-clauses`, the default),
-the escalation is cleared with it and the check can pass — the same result that sign-off
-gives when an agent approved the head. `agent-escalate` is not needed for it, and still
+head, and **a person's** sign-off clears it (`signoff_clears` includes `handoff-clauses`,
+the default), the escalation is cleared with it and the check can pass. It has to be a
+person, by the same rule that answers any escalation: after an agent's `APPROVE`, another
+App's approval adds to a judgement that exists, and is enough for a handoff clause; after a
+rule verdict nothing has judged the head at all, so only a person can. Another App's
+approval on such a head signs off the clause and leaves the escalation standing
+(`action_required`). `agent-escalate` is not needed for it, and still
 governs an agent's own ESCALATE. A rule for a clause that is not a handoff clause stays an
 escalation like any other. Unchanged: the pipeline never merges a head whose verdict is
 escalate, rule-decided or not — the check passes and a person merges.

@@ -981,7 +981,7 @@ export interface CheckVerdict {
   escalated: boolean;
   /** The reviewer's ESCALATE on this head, answered by the sign-off (`agent-escalate`). */
   escalationSignedOff: boolean;
-  /** A rule-decided ESCALATE on this head whose clause is a handoff the sign-off cleared: cleared with it. */
+  /** A rule-decided ESCALATE on this head whose clause is a handoff a PERSON's sign-off cleared: cleared with it. */
   ruleSignedOff: boolean;
   /**
    * `protected-path` / `too-large` failing on this head, cleared because a person
@@ -1026,11 +1026,14 @@ export interface CheckVerdict {
  * A RULE-DECIDED escalation (`rule_verdicts=`: the lane posted ESCALATE because
  * a policy clause already fails, without running its agent) is that clause's own
  * handoff, not a reviewer's judgement. When the clause it names is a handoff
- * clause, is failing on this head, and the sign-off clears it (`handoff-clauses`),
- * the escalation is cleared with it and stands in for the approval nobody was
- * asked for — exactly what the same sign-off gives when an agent approved the
- * head. A rule for a clause that is not a handoff clause, or that no longer
- * fails here, is an escalation like any other.
+ * clause, is failing on this head, and a PERSON's sign-off clears it
+ * (`handoff-clauses`, signoff.person), the escalation is cleared with it and
+ * stands in for the approval nobody was asked for. A person, never another
+ * App's approval: after an agent's APPROVE an App's approval adds to a judgement
+ * that exists; after a rule verdict nothing has judged the head at all, so only
+ * a person can. (The App's approval still signs off the handoff clause itself;
+ * the escalation, and the missing approval, stand.) A rule for a clause that is
+ * not a handoff clause, or that no longer fails here, is an escalation like any other.
  *
  * Merging never reads this: see evaluateMergeGate. The check can pass on an
  * escalated head; the pipeline still never merges one (actOnDecision).
@@ -1047,9 +1050,10 @@ export function checkVerdict(pr: PullRequestFacts, policy: MergePolicy = {}, now
     (d) => (clears.has("handoff-clauses") && handoffs.includes(d)) || (clears.has("escalation-label") && d === label && !!pr.signoff?.person),
   );
   // An answered escalation is the approval for this head.
-  // A rule-decided escalation goes with its clause's handoff.
+  // A rule-decided escalation goes with its clause's handoff — on a person's
+  // sign-off only: nothing has judged this head, so an App's approval is not enough.
   const ruleSignedOff =
-    agentEscalated && pr.ruleEscalation !== undefined && handoff.has(pr.ruleEscalation) && signedOff.some((d) => d.code === pr.ruleEscalation);
+    agentEscalated && pr.ruleEscalation !== undefined && handoff.has(pr.ruleEscalation) && signedOff.some((d) => d.code === pr.ruleEscalation) && !!pr.signoff?.person;
   const answered = escalationSignedOff || ruleSignedOff;
   // A person answered this head's escalation (the reviewer's, or the label's):
   // that answers the path and size rules it was escalated for.

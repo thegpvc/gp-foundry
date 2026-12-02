@@ -1425,18 +1425,31 @@ describe("checkVerdict: policy handoffs", () => {
       expect(v.escalated).toBe(true);
     });
 
-    it("the sign-off that clears the clause clears the rule verdict too — as it would had an agent approved", () => {
+    // A trusted person's approval; `signoff` alone is another App's (no person).
+    const person = { ...signoff, person: "bob" };
+
+    it("another App's approval alone never clears it: nothing has judged the head, so only a person can", () => {
       const v = checkVerdict(ruled({ signoff }), p, NOW);
+      expect(v.conclusion).toBe("action_required");
+      expect(v.ruleSignedOff).toBe(false);
+      expect(v.escalated).toBe(true);
+      // The App's approval still signs off the handoff clause itself, as for any head.
+      expect(v.signedOff.map((d) => d.code)).toEqual(["protected-path"]);
+      // After an agent's APPROVE the same approval is enough: it adds to a judgement that exists.
+      expect(checkVerdict(touching({ signoff }), p, NOW).conclusion).toBe("success");
+    });
+
+    it("a person's sign-off that clears the clause clears the rule verdict too", () => {
+      const v = checkVerdict(ruled({ signoff: person }), p, NOW);
       expect(v.conclusion).toBe("success");
       expect(v.ruleSignedOff).toBe(true);
       expect(v.escalated).toBe(false);
       // Not the reviewer's escalation being answered: agent-escalate is not in play.
       expect(v.escalationSignedOff).toBe(false);
-      expect(checkVerdict(touching({ signoff }), p, NOW).conclusion).toBe("success");
     });
 
     it("every other clause still decides", () => {
-      const v = checkVerdict(ruled({ signoff, ciStatus: "failing" }), p, NOW);
+      const v = checkVerdict(ruled({ signoff: person, ciStatus: "failing" }), p, NOW);
       expect(v.conclusion).toBe("failure");
       expect(v.decision.code).toBe("ci-not-passing");
     });

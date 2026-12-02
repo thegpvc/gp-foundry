@@ -17,6 +17,11 @@
  *
  * The gate still enforces the same clauses on every head, whatever is posted
  * here: this job only spares the agent run that would have restated them.
+ *
+ * No agent has judged a head this job decides. The gate therefore clears a rule
+ * verdict only on a PERSON's sign-off of its clause's handoff (or, like any
+ * ESCALATE, a person's sign-off under agent-escalate) — never on another App's
+ * approval, which is enough only after an agent's own APPROVE.
  */
 import type { EmitContext, StepSpec, WorkflowJobFragment } from "../ir/types.js";
 import { parseVerdictWords, verdictLine } from "../shared/verdicts.js";

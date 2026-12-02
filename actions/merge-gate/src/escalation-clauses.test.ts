@@ -184,9 +184,9 @@ for (const clause of ["protected-path", "too-large"] as const) {
         expect(v.ruleSignedOff).toBe(false);
         expect(v.clearedWithEscalation.map((d) => d.code)).toEqual([clause]);
       });
-      it("the handoff route stays as it was under the default signoff_clears: any sign-off of the handoff clears it", () => {
+      it("the handoff route under the default signoff_clears: a person's sign-off of the handoff clears it, another App's never does", () => {
         const p: MergePolicy = { ...BASE, handoffClauses: ["protected-path", "too-large"] };
-        expect(row(clause, "ESCALATE", p, ruled)).toEqual(["action_required", "success", "success"]);
+        expect(row(clause, "ESCALATE", p, ruled)).toEqual(["action_required", "success", "action_required"]);
         const v = checkVerdict(head(clause, "ESCALATE", "person", ruled), p, NOW);
         expect(v.ruleSignedOff).toBe(true);
         expect(v.escalationSignedOff).toBe(false);
