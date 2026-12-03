@@ -144,7 +144,7 @@ export interface FoundryConfig {
    * The rollout dial: which human PRs the pipeline looks at while it is being
    * brought to a repo. Absent means every PR. See src/shared/scope.ts.
    */
-  rollout?: { authors?: string[]; bot_authors?: string[]; opt_in_label?: string; skip_label?: string };
+  rollout?: { authors?: string[]; bot_authors?: string[]; agent_authors?: string[]; opt_in_label?: string; skip_label?: string };
   /** semantic role -> repo label (the drift-killer). */
   labels: Record<string, string>;
   /** parseable markers shared by prompts + guards + enforcers. */

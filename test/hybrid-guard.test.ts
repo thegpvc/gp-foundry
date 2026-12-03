@@ -669,3 +669,70 @@ describe("rollout.bot_authors: the reviewer's bot pass", () => {
   });
 });
 
+
+// ── rollout.agent_authors (#69): a coding agent's PRs, like a person's ───────
+
+describe("rollout.agent_authors: reviewed on its own events, like a person's PR", () => {
+  const AGENT = "some-agent[bot]";
+  const AGENTS = { rollout: { skip_label: "no-agent-review", agent_authors: [AGENT] } } as Partial<FoundryConfig>;
+  const ev = (login: string, type = "Bot", over: Record<string, unknown> = {}) =>
+    ({ github: { event_name: "pull_request", actor: login, event: { action: "synchronize", pull_request: { number: 7, draft: false, labels: [], user: { login, type }, ...over } } } }) as any;
+  const octo = (user: { login: string; type: string }, over: Record<string, unknown> = {}) =>
+    ({ rest: { pulls: { get: async () => ({ data: { draft: false, labels: [], user, head: { ref: "agent/x" }, ...over } }) } } }) as any;
+
+  it("the guard runs the lane on the agent's own event: a token is minted and the reviewer runs, no bot pass", async () => {
+    const { wf, job } = guardJob({ ...APP, ...AGENTS }, 'skip="unchanged-diff", post="review"');
+    expect(evalGuard(String(job.if), ev(AGENT))).toBe(true);
+    expect(wf.jobs.reviewer_bots_select).toBeUndefined();
+    expect(wf.on.schedule).toBeUndefined();
+    const rollout = JSON.parse(job.steps.find((s: any) => s.id === "scope").with.rollout);
+    expect(rollout.agentAuthors).toEqual([AGENT]);
+    const s = await scopeDecide(octo({ login: AGENT, type: "Bot" }), { owner: "o", repo: "r", number: 7, rollout, botLogin: BOT, requireAgentWritten: false });
+    expect(s).toMatchObject({ inScope: true, run: true });
+    const r = runGuard(job, {
+      scope: { run: String(s.run) as "true", reason: s.reason },
+      fixtures: { "repos/o/r/pulls/7": pr({ user: { login: AGENT, type: "Bot" } }), "repos/o/r/compare/base1...head1": DIFF, "repos/o/r/pulls/7/reviews": [] },
+    });
+    expect(r.steps).toEqual({ scope: "ran", "app-token": "ran", decide: "ran" });
+    expect(reviewerRuns(wf, r)).toBe(true);
+  });
+
+  it("a writing lane still never acts on it: it is not the pipeline's", async () => {
+    const rollout = { agentAuthors: [AGENT] };
+    const s = await scopeDecide(octo({ login: AGENT, type: "Bot" }), { owner: "o", repo: "r", number: 7, rollout, botLogin: BOT, requireAgentWritten: true });
+    expect(s).toMatchObject({ inScope: true, agentWritten: false, run: false });
+  });
+
+  it("with an author allowlist, the agent's events still reach the guard, and another bot's do not", () => {
+    const { job } = guardJob({ ...APP, rollout: { authors: ["alice"], agent_authors: [AGENT] } } as Partial<FoundryConfig>);
+    expect(evalGuard(String(job.if), ev(AGENT))).toBe(true);
+    expect(evalGuard(String(job.if), ev("renovate[bot]"))).toBe(false);
+    expect(evalGuard(String(job.if), ev("alice", "User"))).toBe(true);
+    expect(evalGuard(String(job.if), ev("bob", "User"))).toBe(false);
+    expect(evalGuard(String(job.if), ev(AGENT, "Bot", { draft: true }))).toBe(false);
+  });
+
+  it("the gate's event prefilter lets the agent's PR through, on its own events too", () => {
+    const g = parseDot(`digraph t {
+      start [type=start]
+      gate  [type=merge-gate, policy="agents/policy/merge.yaml", schedule="*/10 * * * *", merge="off"]
+      start -> gate
+    }`);
+    const config = { ...loadConfig(undefined), identity: { bot_login: BOT }, ...APP, ...AGENTS } as FoundryConfig;
+    const ir: Harness = { name: g.name, nodes: g.nodes, edges: g.edges, config, sourcePath: "t.dot" };
+    const gate: any = (yaml.load(compile(ir).files.find((f) => f.path.endsWith("/gate.yml"))!.contents) as any).jobs.gate;
+    const on = (login: string, actor: string) =>
+      evalGuard(String(gate.if), { github: { event_name: "pull_request_review", actor, repository: "o/r", event: { pull_request: { state: "open", draft: false, labels: [], base: { ref: "main" }, head: { repo: { full_name: "o/r" } }, user: { login, type: "Bot" } } } } } as any);
+    expect(on(AGENT, BOT)).toBe(true);
+    expect(on(AGENT, AGENT)).toBe(true);
+    expect(on("renovate[bot]", BOT)).toBe(false);
+  });
+
+  it("with no agent_authors (or an empty list) every workflow is byte-identical", () => {
+    const files = (cfg: Partial<FoundryConfig>) => {
+      const { wf } = guardJob({ ...APP, ...cfg }, 'skip="bot-author,unchanged-diff", post="review"');
+      return yaml.dump(wf);
+    };
+    expect(files({ rollout: { skip_label: "no-agent-review", agent_authors: [] } } as Partial<FoundryConfig>)).toBe(files(ROLLOUT));
+  });
+});

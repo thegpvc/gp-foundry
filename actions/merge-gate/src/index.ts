@@ -1294,7 +1294,8 @@ export async function runHybridGate(opts: {
     );
     // The policy's dependabot lane is its own explicit opt-in, and stays one:
     // when it is on, dependabot's PRs are judged (and merged) on that lane.
-    const onDependabotLane = dependabotLane && author === DEPENDABOT_LOGIN && !p.draft;
+    // Not for a login in rollout.agent_authors, whose PRs are judged like a person's.
+    const onDependabotLane = dependabotLane && author === DEPENDABOT_LOGIN && !p.draft && scope.reason !== "agent-author";
     return { ...scope, onDependabotLane, admitted: scope.inScope || onDependabotLane };
   };
   const windowOfInScope = (all: Pr[]): Pr[] => {
@@ -1403,7 +1404,11 @@ export async function runHybridGate(opts: {
           continue;
         }
       }
-      const facts: PullRequestFacts = { ...gathered, ...(botWritten?.botWritten ? { botWritten: true } : {}) };
+      const facts: PullRequestFacts = {
+        ...gathered,
+        ...(botWritten?.botWritten ? { botWritten: true } : {}),
+        ...(scope.reason === "agent-author" ? { agentAuthor: true } : {}),
+      };
       // No verdict from the approver on this head: no result. A missing required
       // check blocks a merge; a neutral one would PASS it. (The dependabot lane
       // needs no verdict.) A result already on this head — its verdict since

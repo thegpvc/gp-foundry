@@ -51,6 +51,9 @@ repo:
 #                          allowlist), judged like anyone's and reviewed on a schedule.
 #                          The gate merges one only if its merge_bots= names the bot.
 #                          Quote the login: [ ] is YAML syntax.
+#   agent_authors: ["some-agent[bot]"]  ...and a coding agent's PRs (a GitHub App),
+#                          reviewed and approved like a person's: no commit check, no
+#                          bot pass, and a person merges them.
 #   rollout: {}            every PR — the end of a rollout. Keep the key: it is what makes
 #                          the reviewer, the fixer and the gate share one scope.
 rollout:
@@ -58,6 +61,7 @@ rollout:
   # opt_in_label: agent-review
   # skip_label: no-agent-review
   # bot_authors: ["dependabot[bot]"]
+  # agent_authors: ["some-agent[bot]"]
 
 labels: # semantic key -> actual repo label. Guards (`when="label=build"`) resolve
   # through this map, so renaming a repo label is a one-line change HERE —

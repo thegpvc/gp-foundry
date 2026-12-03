@@ -268,6 +268,16 @@ export function validate(ir: Harness, deps: ValidateDeps = {}): Diagnostic[] {
       hint: "remove it from rollout.bot_authors",
     });
   }
+  // rollout.agent_authors: PRs reviewed like a person's — never merged by a grant.
+  const agentAuthors = hybrid ? (rolloutOf(ir.config)?.agentAuthors ?? []) : [];
+  if (botLogin && agentAuthors.includes(botLogin.toLowerCase())) {
+    diags.push({
+      level: "error",
+      code: "config.agent-authors-names-harness",
+      message: `rollout.agent_authors names identity.bot_login ('${botLogin}') — the pipeline's own PRs are always in scope, and are not an agent author's`,
+      hint: "remove it from rollout.agent_authors",
+    });
+  }
   for (const n of ir.nodes) {
     const where = { node: n.id, line: n.line };
     if (n.attrs.merge_bots !== undefined) {
@@ -286,7 +296,16 @@ export function validate(ir: Harness, deps: ValidateDeps = {}): Diagnostic[] {
           hint: "move it to the gate node, which needs merge=\"off\" or merge=\"agent-only\"",
         });
       }
-      for (const b of bots.filter((b) => !botAuthors.includes(b))) {
+      for (const b of bots.filter((b) => agentAuthors.includes(b))) {
+        diags.push({
+          level: "error",
+          code: "node.merge-bots-agent-author",
+          message: `merge_bots= on '${n.id}' names ${b}, which rollout.agent_authors names — an agent author's PR is treated like a person's, and a person merges it`,
+          where,
+          hint: `remove "${b}" from merge_bots=`,
+        });
+      }
+      for (const b of bots.filter((b) => !botAuthors.includes(b) && !agentAuthors.includes(b))) {
         diags.push({
           level: "error",
           code: "node.merge-bots-not-bot-author",

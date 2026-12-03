@@ -31,6 +31,14 @@ export interface Rollout {
    * on it is the bot's: see isBotWritten.
    */
   botAuthors?: string[];
+  /**
+   * Bot logins (a hosted coding agent, `some-agent[bot]`) whose PRs are in scope
+   * and treated like a person's (lower-cased): reviewed, judged on the verdict,
+   * and merged by a person. Like `bot_authors`, naming them does not turn the
+   * dial into an allowlist; unlike it, no commit is checked, since nothing is
+   * granted on the bot's say-so (no bot pass, no merge_bots=).
+   */
+  agentAuthors?: string[];
 }
 
 /** What the scope rule needs to know about a pull request. */
@@ -48,6 +56,7 @@ export type ScopeReason =
   | "harness-bot"
   | "other-bot"
   | "bot-author"
+  | "agent-author"
   | "no-rollout"
   | "author"
   | "opt-in-label"
@@ -91,14 +100,14 @@ function label(raw: unknown, key: string): string | undefined {
 export function parseRollout(raw: unknown, labels: Record<string, string> = {}): Rollout | undefined {
   if (raw === undefined || raw === null) return undefined;
   if (typeof raw !== "object" || Array.isArray(raw)) {
-    throw new Error("rollout must be a mapping with authors, bot_authors, opt_in_label and/or skip_label");
+    throw new Error("rollout must be a mapping with authors, bot_authors, agent_authors, opt_in_label and/or skip_label");
   }
   const r = raw as Record<string, unknown>;
-  const known = new Set(["authors", "bot_authors", "opt_in_label", "skip_label"]);
+  const known = new Set(["authors", "bot_authors", "agent_authors", "opt_in_label", "skip_label"]);
   for (const k of Object.keys(r)) {
-    if (!known.has(k)) throw new Error(`rollout: unknown key '${k}' — expected authors, bot_authors, opt_in_label or skip_label`);
+    if (!known.has(k)) throw new Error(`rollout: unknown key '${k}' — expected authors, bot_authors, agent_authors, opt_in_label or skip_label`);
   }
-  const logins = (key: "authors" | "bot_authors"): string[] | undefined => {
+  const logins = (key: "authors" | "bot_authors" | "agent_authors"): string[] | undefined => {
     const v = r[key];
     if (v === undefined || v === null) return undefined;
     if (!Array.isArray(v)) throw new Error(`rollout.${key} must be a list of GitHub logins`);
@@ -127,6 +136,19 @@ export function parseRollout(raw: unknown, labels: Record<string, string> = {}):
     // An empty list admits nobody, and is left out: it compiles as no key at all.
     if (botAuthors.length) out.botAuthors = botAuthors;
   }
+  const agentAuthors = logins("agent_authors");
+  if (agentAuthors !== undefined) {
+    // Only bot accounts, as for bot_authors: a person needs no key of their own
+    // (they are admitted by authors, the opt-in label, or no allowlist at all).
+    // And one list per login: an agent author must never pick up bot_authors'
+    // path (a bot pass, a merge_bots= grant) or turn the dial into an allowlist.
+    for (const b of agentAuthors) {
+      if (!b.endsWith("[bot]")) throw new Error(`rollout.agent_authors: '${b}' is not a bot login (a bot's login ends in [bot])`);
+      if (authors?.includes(b)) throw new Error(`rollout: '${b}' is in both authors and agent_authors — name it once`);
+      if (botAuthors?.includes(b)) throw new Error(`rollout: '${b}' is in both bot_authors and agent_authors — name it once`);
+    }
+    if (agentAuthors.length) out.agentAuthors = agentAuthors;
+  }
   const resolve = (key: "opt_in_label" | "skip_label") => {
     const v = label(r[key], key);
     return v === undefined ? undefined : (labels[v] ?? v);
@@ -153,11 +175,14 @@ export function parseRollout(raw: unknown, labels: Record<string, string> = {}):
  *   4. A PR opened by a bot named in `bot_authors` is in scope ("bot-author"),
  *      however humans are admitted. Callers act on it only while every commit on
  *      it is the bot's (isBotWritten); a person's push takes it out of that lane.
- *   5. Another bot's PR is out, unless that bot is named in `authors`.
- *   6. With no rollout block — or one that names neither `authors` nor
+ *   5. A PR opened by a bot named in `agent_authors` is in scope ("agent-author"),
+ *      however humans are admitted, and is treated like a person's PR: no commit
+ *      is checked, and nothing (no bot pass, no merge grant) rests on its author.
+ *   6. Another bot's PR is out, unless that bot is named in `authors`.
+ *   7. With no rollout block — or one that names neither `authors` nor
  *      `opt_in_label`, i.e. only a skip label — every remaining PR is in scope.
  *      That is the end of a rollout: nothing left to admit by, only the off switch.
- *   7. Otherwise: an author on the list, or the opt-in label. (`authors: []` is an
+ *   8. Otherwise: an author on the list, or the opt-in label. (`authors: []` is an
  *      admission rule that admits nobody by name; it is not the same as no rule.)
  */
 export function inScope(pr: ScopePr, rollout: Rollout | undefined, botLogin?: string | null): ScopeDecision {
@@ -172,9 +197,12 @@ export function inScope(pr: ScopePr, rollout: Rollout | undefined, botLogin?: st
   if (isBotAuthor(author, rollout)) {
     return { inScope: true, reason: "bot-author", detail: `opened by ${author}, which rollout.bot_authors names` };
   }
+  if (isAgentAuthor(author, rollout)) {
+    return { inScope: true, reason: "agent-author", detail: `opened by ${author}, which rollout.agent_authors names` };
+  }
   const listed = (rollout?.authors ?? []).some((a) => sameLogin(a, author));
   if (isBot(pr) && !listed) {
-    return { inScope: false, reason: "other-bot", detail: `opened by the bot ${author || "?"}, which rollout.authors and rollout.bot_authors do not name` };
+    return { inScope: false, reason: "other-bot", detail: `opened by the bot ${author || "?"}, which rollout.authors, rollout.bot_authors and rollout.agent_authors do not name` };
   }
   if (!rollout || (rollout.authors === undefined && rollout.optInLabel === undefined)) {
     return { inScope: true, reason: "no-rollout", detail: "the rollout names no authors or opt-in label: every PR is in scope" };
@@ -193,6 +221,11 @@ export function inScope(pr: ScopePr, rollout: Rollout | undefined, botLogin?: st
 /** Is `login` one of `rollout.bot_authors`? */
 export function isBotAuthor(login: string | null | undefined, rollout: Rollout | undefined): boolean {
   return (rollout?.botAuthors ?? []).some((b) => sameLogin(b, login));
+}
+
+/** Is `login` one of `rollout.agent_authors`? */
+export function isAgentAuthor(login: string | null | undefined, rollout: Rollout | undefined): boolean {
+  return (rollout?.agentAuthors ?? []).some((b) => sameLogin(b, login));
 }
 
 /** A commit on the PR's head, reduced to who GitHub attributes it to. */

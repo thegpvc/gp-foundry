@@ -458,3 +458,56 @@ describe("pr-scope: rollout.bot_authors", () => {
     });
   });
 });
+
+describe("pr-scope: rollout.agent_authors (#69)", () => {
+  const AGENT = "some-agent[bot]";
+  const rollout = { skipLabel: "no-agent-review", agentAuthors: [AGENT] };
+
+  it("a guard runs the lane on the agent's own event, without reading its commits", async () => {
+    const o = octokit(by(AGENT, "Bot"), [null]);
+    const r = await decide(o, { ...base, rollout, requireAgentWritten: false });
+    expect(r).toMatchObject({ inScope: true, run: true });
+    expect(r.reason).toContain("rollout.agent_authors");
+    expect(o.calls).toEqual(["pulls.get"]);
+  });
+
+  it("a writing lane never runs on it", async () => {
+    const r = await decide(octokit(by(AGENT, "Bot"), [AGENT]), { ...base, rollout, requireAgentWritten: true });
+    expect(r).toMatchObject({ inScope: true, run: false });
+  });
+
+  it("a sweep lists it beside people's PRs, reads no commits, and carries no update level", async () => {
+    const pr = (number: number, login: string, over: Record<string, unknown> = {}) => ({
+      number,
+      draft: false,
+      labels: [],
+      title: "Bump x from 1.0.0 to 2.0.0",
+      user: { login, type: login.endsWith("[bot]") ? "Bot" : "User" },
+      head: { sha: `sha${number}` },
+      base: { ref: "main" },
+      requested_reviewers: [],
+      requested_teams: [],
+      updated_at: "2026-01-01T00:59:00Z",
+      ...over,
+    });
+    const reads: number[] = [];
+    const o = {
+      paginate: async (fn: (p: unknown) => Promise<{ data: unknown }>, params: unknown) => (await fn(params)).data,
+      rest: {
+        pulls: {
+          list: async () => ({ data: [pr(1, "alice"), pr(2, AGENT), pr(3, AGENT, { draft: true }), pr(4, AGENT, { labels: [{ name: "no-agent-review" }] }), pr(5, "renovate[bot]")] }),
+          listCommits: async ({ pull_number }: { pull_number: number }) => {
+            reads.push(pull_number);
+            return { data: [] };
+          },
+        },
+      },
+    } as unknown as Parameters<typeof listInScope>[0];
+    const got = await listInScope(o, { owner: "o", repo: "r", baseBranch: "main", botLogin: BOT, nowMs: Date.parse("2026-01-01T01:00:00Z"), retryDelayMs: 0, rollout });
+    expect(got?.map((p) => p.number)).toEqual([1, 2]);
+    expect(got?.[1]).not.toHaveProperty("bump");
+    expect(reads).toEqual([]);
+    // The bot pass's listing (bot_authors only) never picks it up.
+    expect(await listInScope(o, { owner: "o", repo: "r", baseBranch: "main", botLogin: BOT, retryDelayMs: 0, rollout, botAuthorsOnly: true })).toEqual([]);
+  });
+});
