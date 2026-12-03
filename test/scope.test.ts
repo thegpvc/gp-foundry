@@ -307,6 +307,7 @@ describe("rollout.agent_authors", () => {
       ["a list in neither form", { agent_authors: AGENT }],
       ["a login in authors too", { authors: [AGENT], agent_authors: [AGENT] }],
       ["a login in bot_authors too", { bot_authors: [AGENT], agent_authors: [AGENT] }],
+      ["dependabot, whose events carry no secrets", { agent_authors: ["Dependabot[bot]"] }],
     ])("rejects %s", (_name, raw) => {
       expect(() => parseRollout(raw)).toThrow();
     });
@@ -370,6 +371,22 @@ describe("rollout.agent_authors", () => {
 
     it("may not name the harness bot", () => {
       expect(codes(ir("", { agent_authors: [BOT] }))).toContain("config.agent-authors-names-harness");
+    });
+
+    it("a gate with no merge= (the original, merging by branch) is a build error beside agent_authors", () => {
+      const legacy = (gate: string): Harness => {
+        const g = parseDot(`digraph t {
+          start [type=start]
+          gate  [type=merge-gate, policy="agents/policy/merge.yaml", schedule="*/10 * * * *"${gate}]
+          start -> gate
+        }`);
+        const config = { ...loadConfig(undefined), identity: { bot_login: BOT }, rollout: { agent_authors: [AGENT] } } as FoundryConfig;
+        return { name: g.name, nodes: g.nodes, edges: g.edges, config, sourcePath: "t.dot" };
+      };
+      expect(codes(legacy(""))).toContain("node.agent-authors-merging-gate");
+      expect(codes(legacy(', mode="merge"'))).toContain("node.agent-authors-merging-gate");
+      expect(codes(legacy(', mode="evaluate", check_name="gp-foundry/approval"'))).not.toContain("node.agent-authors-merging-gate");
+      expect(codes(ir("", { agent_authors: [AGENT] }))).not.toContain("node.agent-authors-merging-gate");
     });
 
     it("a plain agent_authors harness validates", () => {

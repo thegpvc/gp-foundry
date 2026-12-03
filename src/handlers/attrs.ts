@@ -1075,8 +1075,8 @@ export function scopePrefilter(rollout: Rollout, botLogin: string | undefined, w
  * prefilter (not a draft, no skip label, an admitted author or label), and not
  * another bot's PR. Without it a person's label or review on a Dependabot,
  * draft or skipped PR starts a run that mints the App token only to find the PR
- * out of scope. Another bot's PR runs only when `rollout.authors` names it, as
- * the scope rule says; the policy's Dependabot lane (runtime content the
+ * out of scope. Another bot's PR runs only when `rollout.authors` or
+ * `rollout.agent_authors` names it, as the scope rule says; the policy's Dependabot lane (runtime content the
  * compiler does not read) is served by the scheduled pass, which is where
  * Dependabot's own events already go.
  */

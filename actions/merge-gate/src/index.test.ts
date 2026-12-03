@@ -847,7 +847,6 @@ describe("the single gate (merge=)", () => {
     });
   });
 
-  // (e) The dependabot lane classifies a grouped update from its commits.
   // rollout.agent_authors (#69): a coding agent's PRs judged like a person's.
   describe("rollout.agent_authors", () => {
     const AGENT = { login: "some-agent[bot]", type: "Bot" };
@@ -885,6 +884,7 @@ describe("the single gate (merge=)", () => {
       expect(check()?.output.text).toContain("a person merges this PR");
     });
 
+    // The compiler refuses dependabot[bot] in agent_authors; the gate still keeps such a PR off the lane.
     it("the policy's dependabot lane never applies: named here, dependabot's PR is judged on the verdict", async () => {
       const LANE = "dependabot:\n  auto_merge: [patch, minor]\n";
       const dep = { author: { login: "dependabot[bot]", type: "Bot" }, headRef: "dependabot/npm/x-2.0.0", title: "Bump x from 1.2.3 to 2.0.0", commits: ["dependabot[bot]"] };
@@ -902,6 +902,7 @@ describe("the single gate (merge=)", () => {
     });
   });
 
+  // (e) The dependabot lane classifies a grouped update from its commits.
   describe("the dependabot lane reads the update level from the commits", () => {
     const DEP = { login: "dependabot[bot]", type: "Bot" };
     const LANE = "dependabot:\n  auto_merge: [patch, minor]\n";

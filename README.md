@@ -277,6 +277,8 @@ are not `bot_authors`-shaped: unsigned, or under a no-reply address that maps to
 - **Admitted beside people.** Like `bot_authors`, naming a bot here does not turn the rollout
   into an allowlist. Drafts and the skip label still win. Logins must end in `[bot]`, and may
   not also appear in `authors` or `bot_authors`, or name `identity.bot_login`.
+  `dependabot[bot]` belongs in `bot_authors`: its events carry no secrets, so lanes cannot
+  run on them.
 - **No commit check.** Commits need not be the bot's or signed by GitHub: nothing is granted
   on the bot's say-so, and a person's push to the branch leaves it a person's PR, which is the
   treatment it already gets.
@@ -285,7 +287,9 @@ are not `bot_authors`-shaped: unsigned, or under a no-reply address that maps to
   never on the policy's dependabot lane.
 - **Never merged by the pipeline.** `merge="agent-only"` stays limited to the pipeline's own
   PRs, and `merge_bots=` may not name an agent author (`node.merge-bots-agent-author`). A
-  person merges it.
+  person merges it. Every merge gate needs `merge=`: the original gate merges any approved
+  PR on an agent branch, so beside `agent_authors` it is a build error
+  (`node.agent-authors-merging-gate`).
 
 Set `identity.bot_login` to the account the pipeline actually posts as (under PAT auth, the
 PAT's owner). It is how the pipeline recognizes its own PRs; if it is wrong, the guard job's

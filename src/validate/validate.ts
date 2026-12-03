@@ -278,6 +278,19 @@ export function validate(ir: Harness, deps: ValidateDeps = {}): Diagnostic[] {
       hint: "remove it from rollout.agent_authors",
     });
   }
+  // The original gate merges every approved PR on an agent branch, whoever opened
+  // it: an agent author's PR, once approved, would be merged by the pipeline.
+  if (agentAuthors.length) {
+    for (const n of ir.nodes.filter((n) => n.type === "merge-gate" && mergeSettingOf(n) === undefined && !isEvaluateGate(n))) {
+      diags.push({
+        level: "error",
+        code: "node.agent-authors-merging-gate",
+        message: `rollout.agent_authors is set, but merge-gate '${n.id}' has no merge= — it merges any approved PR on a '${ir.config.repo.branch_prefix}' branch, an agent author's included, which a person must merge`,
+        where: { node: n.id, line: n.line },
+        hint: `set merge="off" or merge="agent-only" on '${n.id}'`,
+      });
+    }
+  }
   for (const n of ir.nodes) {
     const where = { node: n.id, line: n.line };
     if (n.attrs.merge_bots !== undefined) {

@@ -169,13 +169,15 @@ rollout:                       # `rollout: {}` = every PR
 - **`agent_authors`: a coding agent's PRs, like a person's.** For a hosted agent (a GitHub
   App) whose commits are unsigned or carry a no-reply author, so `bot_authors` would never
   hold. Logins must end in `[bot]` and may not repeat `authors` or `bot_authors`
-  (`config.bad-rollout`) or name `identity.bot_login` (`config.agent-authors-names-harness`).
+  (`config.bad-rollout`), name `dependabot[bot]` (its events carry no secrets; use
+  `bot_authors`), or name `identity.bot_login` (`config.agent-authors-names-harness`).
   It does not make the rollout an allowlist. Scope reason `agent-author`; no commit is read.
   Its events reach the lane's guard, which runs the lane on them like a person's (no bot
   pass, no `bump` context); the gate's prefilter lets them through; the gate judges it on the
   verdict and never on the dependabot lane (`agentAuthor` fact). Never merged:
-  `merge="agent-only"` is the pipeline's own PRs, and `merge_bots=` may not name it
-  (`node.merge-bots-agent-author`). Writing lanes never act on it.
+  `merge="agent-only"` is the pipeline's own PRs, `merge_bots=` may not name it
+  (`node.merge-bots-agent-author`), and a merge gate without `merge=` (which merges any
+  approved agent-branch PR) is an error beside it (`node.agent-authors-merging-gate`). Writing lanes never act on it.
 - **Known gap:** review panels (parallel → fan_in) have no bot pass; their prefilter leaves
   the listed bots' PRs out.
 

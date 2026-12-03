@@ -130,7 +130,7 @@
         "agent_authors": {
           "type": "array",
           "items": { "type": "string", "pattern": "\\[[Bb][Oo][Tt]\\]$" },
-          "description": "Bot logins (e.g. a hosted coding agent's some-agent[bot]) whose PRs are reviewed and judged like a person's, as well as whatever admits people; naming them does not make the rollout an allowlist. No commit is checked: event-driven lanes run on the PR's own events, there is no bot pass and no dependabot lane, and a person merges it (merge_bots= may not name one). A login may not also be in authors or bot_authors. Case-insensitive."
+          "description": "Bot logins (e.g. a hosted coding agent's some-agent[bot]) whose PRs are reviewed and judged like a person's, as well as whatever admits people; naming them does not make the rollout an allowlist. No commit is checked: event-driven lanes run on the PR's own events, there is no bot pass and no dependabot lane, and a person merges it (merge_bots= may not name one). A login may not also be in authors or bot_authors, and dependabot[bot] belongs in bot_authors. Case-insensitive."
         },
         "opt_in_label": {
           "type": "string",

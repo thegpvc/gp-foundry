@@ -144,6 +144,10 @@ export function parseRollout(raw: unknown, labels: Record<string, string> = {}):
     // path (a bot pass, a merge_bots= grant) or turn the dial into an allowlist.
     for (const b of agentAuthors) {
       if (!b.endsWith("[bot]")) throw new Error(`rollout.agent_authors: '${b}' is not a bot login (a bot's login ends in [bot])`);
+      // Dependabot's own events carry none of the repo's secrets, so a lane run on
+      // them (an agent author's path) could never mint its token: it needs the
+      // bot pass, which is bot_authors'.
+      if (b === "dependabot[bot]") throw new Error(`rollout.agent_authors: '${b}' — its events carry no secrets, so lanes cannot run on them; name it in bot_authors instead`);
       if (authors?.includes(b)) throw new Error(`rollout: '${b}' is in both authors and agent_authors — name it once`);
       if (botAuthors?.includes(b)) throw new Error(`rollout: '${b}' is in both bot_authors and agent_authors — name it once`);
     }
