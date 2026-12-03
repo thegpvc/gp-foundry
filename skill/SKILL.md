@@ -100,7 +100,8 @@ Listen for:
   should the pipeline review, besides its own?* → the `rollout` block in
   `foundry.config.yaml` (`authors: []` to start with only its own; add logins or an
   `opt_in_label` to widen; `rollout: {}` for everyone; `bot_authors: ["dependabot[bot]"]` to
-  have it judge a dependency bot's PRs too, with the same roles as anyone's). *Should it
+  have it judge a dependency bot's PRs too, with the same roles as anyone's;
+  `agent_authors: ["some-agent[bot]"]` to review a hosted coding agent's PRs like a person's). *Should it
   merge what it writes?* → `merge="off"` (publish the gate's verdict as a check, a person
   merges — the default) or `merge="agent-only"` on the gate. *Should it merge a bot's PRs?* →
   a separate grant, `merge_bots="dependabot[bot]"` on the gate. It never merges or pushes to a

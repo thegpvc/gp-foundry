@@ -42,7 +42,8 @@ Confirm with the user, then edit:
   pipeline posts as (under PAT auth, the PAT's owner): it is how the pipeline recognizes its
   own PRs. Leave `rollout: { authors: [] }` to start with the pipeline's own PRs only; add
   logins (or an `opt_in_label`) to have it review people's PRs too, and
-  `bot_authors: ["dependabot[bot]"]` to have it judge a dependency bot's PRs as well.
+  `bot_authors: ["dependabot[bot]"]` to have it judge a dependency bot's PRs as well, or
+  `agent_authors: ["some-agent[bot]"]` to review a hosted coding agent's PRs like a person's.
 - **`.github/agents/scope.yaml`** — what must agents NEVER touch (`immutable_paths`)?
   Add the repo's build/test commands to `guidance:` (e.g. "run `make test` before any PR").
 - **`.github/agents/roles/*.md`** — the "Repo-specific guidance" of `builder.md`,

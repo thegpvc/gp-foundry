@@ -283,3 +283,114 @@ describe("rollout.bot_authors", () => {
   });
 });
 
+
+// rollout.agent_authors (#69): a coding agent's PRs reviewed and approved like a person's.
+describe("rollout.agent_authors", () => {
+  const AGENT = "some-agent[bot]";
+
+  describe("parseRollout", () => {
+    it("reads bot logins, lower-cased and de-duplicated, beside the other keys", () => {
+      expect(parseRollout({ skip_label: "no-agent-review", agent_authors: ["Some-Agent[bot]", AGENT], bot_authors: ["dependabot[bot]"] })).toEqual({
+        skipLabel: "no-agent-review",
+        botAuthors: ["dependabot[bot]"],
+        agentAuthors: [AGENT],
+      });
+    });
+
+    it("an empty list is left out, so it compiles as no key at all", () => {
+      expect(parseRollout({ agent_authors: [] })).toEqual({});
+    });
+
+    it.each([
+      ["a person's login", { agent_authors: ["alice"] }],
+      ["a login carrying an expression", { agent_authors: ["a' || true || '[bot]"] }],
+      ["a list in neither form", { agent_authors: AGENT }],
+      ["a login in authors too", { authors: [AGENT], agent_authors: [AGENT] }],
+      ["a login in bot_authors too", { bot_authors: [AGENT], agent_authors: [AGENT] }],
+      ["dependabot, whose events carry no secrets", { agent_authors: ["Dependabot[bot]"] }],
+    ])("rejects %s", (_name, raw) => {
+      expect(() => parseRollout(raw)).toThrow();
+    });
+  });
+
+  describe("inScope", () => {
+    const decide = (pr: ScopePr, r: Rollout) => inScope(pr, r, BOT);
+
+    it("is in scope beside people admitted by default — and does not turn the dial into an allowlist", () => {
+      const r: Rollout = { skipLabel: "no-agent-review", agentAuthors: [AGENT] };
+      expect(decide(bot(AGENT), r)).toMatchObject({ inScope: true, reason: "agent-author" });
+      expect(decide(bot("Some-Agent[bot]"), r).reason).toBe("agent-author");
+      expect(decide(human("bob"), r)).toMatchObject({ inScope: true, reason: "no-rollout" });
+      expect(decide(bot("renovate[bot]"), r)).toMatchObject({ inScope: false, reason: "other-bot" });
+    });
+
+    it("is in scope beside people admitted by allowlist or opt-in label", () => {
+      const r: Rollout = { authors: ["alice"], optInLabel: "agent-review", agentAuthors: [AGENT] };
+      expect(decide(bot(AGENT), r).reason).toBe("agent-author");
+      expect(decide(human("alice"), r).reason).toBe("author");
+      expect(decide(human("bob"), r)).toMatchObject({ inScope: false, reason: "not-in-rollout" });
+      expect(decide(human("bob", { labels: ["agent-review"] }), r).reason).toBe("opt-in-label");
+      expect(decide(bot(AGENT), { authors: [], agentAuthors: [AGENT] }).reason).toBe("agent-author");
+    });
+
+    it("drafts and the skip label still win", () => {
+      const r: Rollout = { skipLabel: "no-agent-review", agentAuthors: [AGENT] };
+      expect(decide(bot(AGENT, { labels: ["no-agent-review"] }), r)).toMatchObject({ inScope: false, reason: "skip-label" });
+      expect(decide(bot(AGENT, { draft: true }), r)).toMatchObject({ inScope: false, reason: "draft" });
+    });
+
+    it("is never a bot author: no bot-written path, whatever its commits", () => {
+      const r: Rollout = { agentAuthors: [AGENT] };
+      const signed = { authorLogin: AGENT, verified: true, committerLogin: "web-flow" };
+      expect(isBotWritten({ authorLogin: AGENT }, [signed], r).botWritten).toBe(false);
+    });
+  });
+
+  describe("validate", () => {
+    const ir = (gateAttrs: string, rollout: object): Harness => {
+      const g = parseDot(`digraph t {
+        start [type=start]
+        gate  [type=merge-gate, policy="agents/policy/merge.yaml", schedule="*/10 * * * *", merge="off"${gateAttrs ? ", " + gateAttrs : ""}]
+        start -> gate
+      }`);
+      expect(g.errors).toEqual([]);
+      const config = { ...loadConfig(undefined), identity: { bot_login: BOT }, rollout } as FoundryConfig;
+      return { name: g.name, nodes: g.nodes, edges: g.edges, config, sourcePath: "t.dot" };
+    };
+    const codes = (h: Harness) => validate(h).filter((d) => d.level === "error").map((d) => d.code);
+
+    it("merge_bots= may not name an agent author", () => {
+      expect(codes(ir(`merge_bots="${AGENT}"`, { agent_authors: [AGENT] }))).toContain("node.merge-bots-agent-author");
+      expect(codes(ir(`merge_bots="${AGENT}"`, { agent_authors: [AGENT] }))).not.toContain("node.merge-bots-not-bot-author");
+    });
+
+    it("a login in two lists is a build error", () => {
+      expect(codes(ir("", { bot_authors: [AGENT], agent_authors: [AGENT] }))).toContain("config.bad-rollout");
+      expect(codes(ir("", { authors: [AGENT], agent_authors: [AGENT] }))).toContain("config.bad-rollout");
+    });
+
+    it("may not name the harness bot", () => {
+      expect(codes(ir("", { agent_authors: [BOT] }))).toContain("config.agent-authors-names-harness");
+    });
+
+    it("a gate with no merge= (the original, merging by branch) is a build error beside agent_authors", () => {
+      const legacy = (gate: string): Harness => {
+        const g = parseDot(`digraph t {
+          start [type=start]
+          gate  [type=merge-gate, policy="agents/policy/merge.yaml", schedule="*/10 * * * *"${gate}]
+          start -> gate
+        }`);
+        const config = { ...loadConfig(undefined), identity: { bot_login: BOT }, rollout: { agent_authors: [AGENT] } } as FoundryConfig;
+        return { name: g.name, nodes: g.nodes, edges: g.edges, config, sourcePath: "t.dot" };
+      };
+      expect(codes(legacy(""))).toContain("node.agent-authors-merging-gate");
+      expect(codes(legacy(', mode="merge"'))).toContain("node.agent-authors-merging-gate");
+      expect(codes(legacy(', mode="evaluate", check_name="gp-foundry/approval"'))).not.toContain("node.agent-authors-merging-gate");
+      expect(codes(ir("", { agent_authors: [AGENT] }))).not.toContain("node.agent-authors-merging-gate");
+    });
+
+    it("a plain agent_authors harness validates", () => {
+      expect(codes(ir("", { agent_authors: [AGENT] }))).toEqual([]);
+    });
+  });
+});

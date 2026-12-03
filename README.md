@@ -196,6 +196,7 @@ rollout:
   # opt_in_label: agent-review # ...and any PR carrying this label
   # skip_label: no-agent-review
   # bot_authors: ["dependabot[bot]"] # ...and these bots' PRs (quoted: [ ] is YAML syntax)
+  # agent_authors: ["some-agent[bot]"] # ...and a coding agent's PRs, treated like a person's
 ```
 
 - **Quiet approvals.** `quiet_verdicts="APPROVE"` on the approver delivers an approval as a
@@ -205,7 +206,8 @@ rollout:
   gets a fresh review and a fresh verdict on the same head; the gate holds its check and
   merges nothing until then, then removes the label.
 - **What the pipeline looks at.** Its own PRs always; then whoever the rollout admits.
-  Drafts and other bots' PRs never, unless named in `bot_authors` (below). `rollout: {}` is every PR.
+  Drafts and other bots' PRs never, unless named in `bot_authors` or `agent_authors` (below).
+  `rollout: {}` is every PR.
 - **What it may change.** Lanes that read (the reviewer, the gate's check) run on any PR in
   scope. Lanes that write (the fixer, a merge) act only on a PR the pipeline *wrote*:
   opened by `identity.bot_login`, every commit its own. One commit from anyone else and a
@@ -265,6 +267,29 @@ out, and the skip label and drafts still win.
   the block is classified by its `update-type` line, or, where it has none (a security
   update never does), by the versions the commit body names for it; the highest level wins,
   and a dependency with neither makes the update `unknown`.
+
+### Coding agents beside people
+
+`rollout.agent_authors` admits the PRs of a hosted coding agent, a GitHub App such as
+`some-agent[bot]`, and treats them exactly like a person's PR. Use it for a bot whose commits
+are not `bot_authors`-shaped: unsigned, or under a no-reply address that maps to no account.
+
+- **Admitted beside people.** Like `bot_authors`, naming a bot here does not turn the rollout
+  into an allowlist. Drafts and the skip label still win. Logins must end in `[bot]`, and may
+  not also appear in `authors` or `bot_authors`, or name `identity.bot_login`.
+  `dependabot[bot]` belongs in `bot_authors`: its events carry no secrets, so lanes cannot
+  run on them.
+- **No commit check.** Commits need not be the bot's or signed by GitHub: nothing is granted
+  on the bot's say-so, and a person's push to the branch leaves it a person's PR, which is the
+  treatment it already gets.
+- **The same path as a person's PR.** Event-driven lanes run on its own events (no bot pass);
+  the agent gets no dependency-update context; the gate judges it on the approver's verdict,
+  never on the policy's dependabot lane.
+- **Never merged by the pipeline.** `merge="agent-only"` stays limited to the pipeline's own
+  PRs, and `merge_bots=` may not name an agent author (`node.merge-bots-agent-author`). A
+  person merges it. Every merge gate needs `merge=`: the original gate merges any approved
+  PR on an agent branch, so beside `agent_authors` it is a build error
+  (`node.agent-authors-merging-gate`).
 
 Set `identity.bot_login` to the account the pipeline actually posts as (under PAT auth, the
 PAT's owner). It is how the pipeline recognizes its own PRs; if it is wrong, the guard job's

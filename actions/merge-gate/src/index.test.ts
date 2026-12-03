@@ -847,6 +847,61 @@ describe("the single gate (merge=)", () => {
     });
   });
 
+  // rollout.agent_authors (#69): a coding agent's PRs judged like a person's.
+  describe("rollout.agent_authors", () => {
+    const AGENT = { login: "some-agent[bot]", type: "Bot" };
+    const rollout = { skipLabel: "no-agent-review", agentAuthors: ["some-agent[bot]"] };
+    // Unsigned, under a no-reply address GitHub maps to no account.
+    const agent = (over: Partial<World> = {}): Partial<World> => ({ author: AGENT, headRef: "agent-x/feature", commits: [null, null], ...over });
+
+    it("evaluates the agent's PR on the verdict, whatever its commits", async () => {
+      gate("off", agent(), rollout);
+      await run();
+      expect(outputs.evaluated).toBe("1");
+      expect(check()?.conclusion).toBe("success");
+    });
+
+    it("beside an allowlist of people, it is still judged", async () => {
+      gate("off", agent(), { authors: ["alice"], agentAuthors: ["some-agent[bot]"] });
+      await run();
+      expect(outputs.evaluated).toBe("1");
+    });
+
+    it("drafts and the skip label still keep it out", async () => {
+      gate("off", agent({ draft: true }), rollout);
+      await run();
+      expect(outputs.evaluated).toBe("0");
+      gate("off", agent({ labels: ["no-agent-review"] }), rollout);
+      await run();
+      expect(outputs.evaluated).toBe("0");
+    });
+
+    it('is never merged: merge="agent-only" is the pipeline\'s own PRs, and a person merges this one', async () => {
+      gate("agent-only", agent(), rollout);
+      await run();
+      expect(check()?.conclusion).toBe("success");
+      expect(methods()).not.toContain("pulls.merge");
+      expect(check()?.output.text).toContain("a person merges this PR");
+    });
+
+    // The compiler refuses dependabot[bot] in agent_authors; the gate still keeps such a PR off the lane.
+    it("the policy's dependabot lane never applies: named here, dependabot's PR is judged on the verdict", async () => {
+      const LANE = "dependabot:\n  auto_merge: [patch, minor]\n";
+      const dep = { author: { login: "dependabot[bot]", type: "Bot" }, headRef: "dependabot/npm/x-2.0.0", title: "Bump x from 1.2.3 to 2.0.0", commits: ["dependabot[bot]"] };
+      gate("agent-only", dep, { agentAuthors: ["dependabot[bot]"] }, LANE);
+      await run();
+      expect(check()?.conclusion).toBe("success");
+      expect(shown()).not.toContain("needs a human");
+      expect(methods()).not.toContain("pulls.merge");
+    });
+
+    it("merge-bots naming it is refused", async () => {
+      gate("off", agent(), rollout, "", "some-agent[bot]");
+      await run();
+      expect(failures.join(" ")).toContain("merge-bots names some-agent[bot]");
+    });
+  });
+
   // (e) The dependabot lane classifies a grouped update from its commits.
   describe("the dependabot lane reads the update level from the commits", () => {
     const DEP = { login: "dependabot[bot]", type: "Bot" };

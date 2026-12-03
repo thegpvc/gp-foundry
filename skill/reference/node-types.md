@@ -98,12 +98,14 @@ rollout:                       # `rollout: {}` = every PR
   opt_in_label: agent-review   # ...or any PR carrying this label
   skip_label: no-agent-review  # never these
   bot_authors: ["dependabot[bot]"]  # ...and these bots' PRs, without an allowlist
+  agent_authors: ["some-agent[bot]"]  # ...and a coding agent's, treated like a person's
 ```
 
 - **Scope is the rollout, not the branch prefix.** In order: a draft never; a PR with the
   skip label never; a PR `identity.bot_login` opened always; a bot named in `bot_authors`
   (exact login) always, though lanes act on it only while every commit on the head is that
-  bot's; another bot only if named in `authors`; then a listed author or the opt-in label. A block naming neither `authors` nor
+  bot's; a bot named in `agent_authors` always, treated like a person's PR (no commit check);
+  another bot only if named in `authors`; then a listed author or the opt-in label. A block naming neither `authors` nor
   `opt_in_label` admits everyone. Finish a rollout by emptying the block, not deleting it:
   without the key the harness is not hybrid.
 - **One implementation.** Each event-driven PR lane gets a `<node>_guard` job that runs the
@@ -164,6 +166,18 @@ rollout:                       # `rollout: {}` = every PR
   named): **the verdict wins**. The lane's level now reads the `updated-dependencies` block of
   dependabot's own GitHub-signed commits as well as the title (the higher). Commits the gate
   cannot read: not evaluated that tick.
+- **`agent_authors`: a coding agent's PRs, like a person's.** For a hosted agent (a GitHub
+  App) whose commits are unsigned or carry a no-reply author, so `bot_authors` would never
+  hold. Logins must end in `[bot]` and may not repeat `authors` or `bot_authors`
+  (`config.bad-rollout`), name `dependabot[bot]` (its events carry no secrets; use
+  `bot_authors`), or name `identity.bot_login` (`config.agent-authors-names-harness`).
+  It does not make the rollout an allowlist. Scope reason `agent-author`; no commit is read.
+  Its events reach the lane's guard, which runs the lane on them like a person's (no bot
+  pass, no `bump` context); the gate's prefilter lets them through; the gate judges it on the
+  verdict and never on the dependabot lane (`agentAuthor` fact). Never merged:
+  `merge="agent-only"` is the pipeline's own PRs, `merge_bots=` may not name it
+  (`node.merge-bots-agent-author`), and a merge gate without `merge=` (which merges any
+  approved agent-branch PR) is an error beside it (`node.agent-authors-merging-gate`). Writing lanes never act on it.
 - **Known gap:** review panels (parallel → fan_in) have no bot pass; their prefilter leaves
   the listed bots' PRs out.
 

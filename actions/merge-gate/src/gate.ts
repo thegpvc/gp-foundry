@@ -82,6 +82,11 @@ export interface PullRequestFacts {
    */
   botWritten?: boolean;
   /**
+   * The single gate admitted this PR through `rollout.agent_authors`: judged on
+   * the approver's verdict like a person's PR, never on the dependabot lane.
+   */
+  agentAuthor?: boolean;
+  /**
    * The head's commits, read when the caller asked (a bot's PR, or the pipeline's
    * own under merge="agent-only") and always for dependabot's. Undefined when they
    * could not be read, or the list read was not the head's.
@@ -1469,8 +1474,8 @@ export function evaluateMergeGate(
 
   // Lane split: a genuine dependabot PR is scored on its own track (no human
   // approval, but only safe semver bumps). Author, not branch name, is the gate.
-  // Not one the rollout admits as a bot author: its verdict decides (botWritten).
-  if (pr.authorLogin === DEPENDABOT_LOGIN && !pr.botWritten) {
+  // Not one the rollout admits as a bot or agent author: its verdict decides.
+  if (pr.authorLogin === DEPENDABOT_LOGIN && !pr.botWritten && !pr.agentAuthor) {
     return evaluateDependabotLane(pr, policy, policy.labels?.needsHuman, policy.labels?.rebaseNeeded);
   }
 
@@ -1507,7 +1512,7 @@ export function failingClauses(
   if (blocked) failing.push(blocked);
   const escalated = escalationLabelClause(pr, policy);
   if (escalated) failing.push(escalated);
-  if (pr.authorLogin === DEPENDABOT_LOGIN && !pr.botWritten) {
+  if (pr.authorLogin === DEPENDABOT_LOGIN && !pr.botWritten && !pr.agentAuthor) {
     const d = evaluateDependabotLane(pr, policy, policy.labels?.needsHuman, policy.labels?.rebaseNeeded);
     if (d.action !== "merge") failing.push(d);
     return failing;

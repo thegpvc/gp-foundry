@@ -1056,6 +1056,8 @@ export function scopePrefilter(rollout: Rollout, botLogin: string | undefined, w
       ...(botLogin ? [by(botLogin)] : []),
       ...(rollout.authors ?? []).map(by),
       ...(admitBotAuthors ? (rollout.botAuthors ?? []).map(by) : []),
+      // rollout.agent_authors: treated like a person's PR, on its own events.
+      ...(rollout.agentAuthors ?? []).map(by),
     ];
     if (rollout.optInLabel) admit.push(`contains(${PR}.labels.*.name, ${exprString(rollout.optInLabel)})`);
     clauses.push(admit.length === 1 ? admit[0]! : `(${admit.length ? admit.join(" || ") : by(NO_AUTHOR)})`);
@@ -1073,8 +1075,8 @@ export function scopePrefilter(rollout: Rollout, botLogin: string | undefined, w
  * prefilter (not a draft, no skip label, an admitted author or label), and not
  * another bot's PR. Without it a person's label or review on a Dependabot,
  * draft or skipped PR starts a run that mints the App token only to find the PR
- * out of scope. Another bot's PR runs only when `rollout.authors` names it, as
- * the scope rule says; the policy's Dependabot lane (runtime content the
+ * out of scope. Another bot's PR runs only when `rollout.authors` or
+ * `rollout.agent_authors` names it, as the scope rule says; the policy's Dependabot lane (runtime content the
  * compiler does not read) is served by the scheduled pass, which is where
  * Dependabot's own events already go.
  */
@@ -1083,7 +1085,8 @@ export function singleGatePrefilter(rollout: Rollout, botLogin: string | undefin
   // rollout.bot_authors too: an event on their PR from a person or the harness
   // (a label, the approver's verdict) runs with secrets. Their own events are
   // turned away by the gate's `github.actor` clause, as Dependabot's always were.
-  const bots = [...(botLogin ? [botLogin] : []), ...(rollout.authors ?? []), ...(rollout.botAuthors ?? [])].filter((a, i, all) => all.indexOf(a) === i);
+  // rollout.agent_authors: their PRs are judged like a person's, on any event.
+  const bots = [...(botLogin ? [botLogin] : []), ...(rollout.authors ?? []), ...(rollout.botAuthors ?? []), ...(rollout.agentAuthors ?? [])].filter((a, i, all) => all.indexOf(a) === i);
   const scope = scopePrefilter(rollout, botLogin, false);
   // Admission by login alone (authors, no opt-in label) already names every
   // author it lets in, bots included: nothing to add.
