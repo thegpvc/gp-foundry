@@ -248,6 +248,14 @@ describe("merge-gate evaluate mode", () => {
     expect(outputs).toMatchObject({ evaluated: "1", "checks-written": "1", merged: "false" });
   });
 
+  it("fails the check when CI failed and a skipped duplicate run of the workflow is newer", async () => {
+    const ci = (id: number, conclusion: string) => ({ id, name: "ci", status: "completed", conclusion, app: { slug: "github-actions" } });
+    setup({ ci: [ci(1, "failure"), ci(2, "skipped")] });
+    await run();
+    const create = stub.calls.find((c) => c.method === "checks.create");
+    expect(create?.params).toMatchObject({ conclusion: "failure", output: { title: "Not ready: ci-not-passing" } });
+  });
+
   it("updates its existing check in place when the result changed", async () => {
     setup({
       threads: [openThread],

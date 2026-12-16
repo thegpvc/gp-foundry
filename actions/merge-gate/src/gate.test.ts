@@ -1059,6 +1059,55 @@ describe("latestAttemptPerCheck (range-labs/mono#12952)", () => {
   });
 });
 
+describe("latestAttemptPerCheck: a skipped copy never hides a run that ran", () => {
+  // One workflow run per event of a pull_request workflow (opened, then each label
+  // change), where only one executes its jobs and the rest are skipped.
+  const run = (id: number, name: string, conclusion: string | null, status = "completed") => ({
+    id,
+    name,
+    status,
+    conclusion,
+    app: { slug: "github-actions" },
+  });
+
+  it("reports the real failure when a skipped copy has the higher id", () => {
+    const out = latestAttemptPerCheck([run(10, "test", "failure"), run(20, "test", "skipped"), run(30, "test", "skipped")]);
+    expect(out.map((c) => [c.id, c.conclusion])).toEqual([[10, "failure"]]);
+  });
+
+  it("…in either order the runs are listed", () => {
+    const out = latestAttemptPerCheck([run(20, "test", "skipped"), run(10, "test", "failure")]);
+    expect(out.map((c) => [c.id, c.conclusion])).toEqual([[10, "failure"]]);
+  });
+
+  it("keeps the real success, not the newer skipped copy", () => {
+    const out = latestAttemptPerCheck([run(10, "test", "success"), run(20, "test", "skipped")]);
+    expect(out.map((c) => [c.id, c.conclusion])).toEqual([[10, "success"]]);
+  });
+
+  it("keeps a run still in progress over a newer skipped copy", () => {
+    const out = latestAttemptPerCheck([run(10, "test", null, "in_progress"), run(20, "test", "skipped")]);
+    expect(out.map((c) => [c.id, c.status])).toEqual([[10, "in_progress"]]);
+  });
+
+  it("keeps a cancelled real run over a newer skipped copy, so CI that never finished does not pass", () => {
+    const out = latestAttemptPerCheck([run(10, "test", "cancelled"), run(20, "test", "skipped")]);
+    expect(out.map((c) => [c.id, c.conclusion])).toEqual([[10, "cancelled"]]);
+  });
+
+  it("falls back to the newest skipped copy when every copy was skipped", () => {
+    const out = latestAttemptPerCheck([run(10, "test", "skipped"), run(20, "test", "skipped")]);
+    expect(out.map((c) => [c.id, c.conclusion])).toEqual([[20, "skipped"]]);
+  });
+
+  it("still lets the newest real attempt win among runs that ran", () => {
+    const rerun = latestAttemptPerCheck([run(10, "test", "failure"), run(20, "test", "skipped"), run(30, "test", "success")]);
+    expect(rerun.map((c) => [c.id, c.conclusion])).toEqual([[30, "success"]]);
+    const regression = latestAttemptPerCheck([run(10, "test", "success"), run(30, "test", "failure"), run(40, "test", "skipped")]);
+    expect(regression.map((c) => [c.id, c.conclusion])).toEqual([[30, "failure"]]);
+  });
+});
+
 // ── evaluate-mode clauses ────────────────────────────────────────────────────
 
 describe("require_no_open_threads", () => {
