@@ -478,6 +478,16 @@ describe("latestCheckRuns", () => {
     ]);
     expect(kept.map((r) => [r.name, r.id])).toEqual([["a", 8], ["b", 6]]);
   });
+
+  it("never lets a skipped copy hide a run that ran, unless every copy was skipped", () => {
+    const kept = latestCheckRuns([
+      { id: 10, name: "a", status: "completed", conclusion: "failure", started_at: "2026-03-24T01:00:00Z" },
+      { id: 11, name: "a", status: "completed", conclusion: "skipped", started_at: "2026-03-24T02:00:00Z" },
+      { id: 20, name: "b", status: "completed", conclusion: "skipped", started_at: "2026-03-24T01:00:00Z" },
+      { id: 21, name: "b", status: "completed", conclusion: "skipped", started_at: "2026-03-24T02:00:00Z" },
+    ]);
+    expect(kept.map((r) => [r.name, r.id, r.conclusion])).toEqual([["a", 10, "failure"], ["b", 21, "skipped"]]);
+  });
 });
 
 describe("formatContext - degraded fetches say so", () => {

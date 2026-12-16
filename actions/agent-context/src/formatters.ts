@@ -9,6 +9,7 @@ import {
   stripControlChars,
   DEFAULT_CONFIG,
 } from "../../sanitize-untrusted-input/src/sanitize.js";
+import { latestRunPerCheck } from "../../../src/shared/check-runs.js";
 
 // Cap diff output at ~100KB to stay well within an LLM's context window budget
 // while still providing meaningful code review context.
@@ -382,25 +383,19 @@ function formatChangedFiles(files: ChangedFileData[] | undefined, opts: FormatOp
  * superseded run in place under the same name, and a reader shown both cannot
  * tell which verdict stands. "Latest" is the most recently started; ids are
  * monotonic, so the higher id breaks a tie or stands in for a missing start time.
- * Sorted by name so the output is stable across runs.
+ * A skipped copy never replaces a run that was not skipped, as in the merge gate
+ * (src/shared/check-runs.ts). Sorted by name so the output is stable across runs.
  */
 export function latestCheckRuns(runs: CheckRunData[]): CheckRunData[] {
   const started = (r: CheckRunData): number => {
     const t = r.started_at ? Date.parse(r.started_at) : NaN;
     return Number.isNaN(t) ? -Infinity : t;
   };
-  const latest = new Map<string, CheckRunData>();
-  for (const run of runs) {
-    const kept = latest.get(run.name);
-    if (
-      !kept ||
-      started(run) > started(kept) ||
-      (started(run) === started(kept) && run.id > kept.id)
-    ) {
-      latest.set(run.name, run);
-    }
-  }
-  return [...latest.values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  return latestRunPerCheck(
+    runs,
+    (r) => r.name,
+    (run, kept) => started(run) > started(kept) || (started(run) === started(kept) && run.id > kept.id),
+  ).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 }
 
 /**

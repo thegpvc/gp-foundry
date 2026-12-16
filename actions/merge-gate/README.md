@@ -24,7 +24,11 @@ disqualifying first:
    matches `approvalBodyRegex`). See [Who can approve](#who-can-approve).
 4. **Approval delay** — at least `approvalDelayMinutes` must have elapsed.
 5. **CI passing** — the check-run rollup for the head SHA must be `passing`
-   (unless `requireCi: false`).
+   (unless `requireCi: false`). Per check, the newest attempt counts, but a
+   skipped copy never replaces a run that ran: a workflow that runs once per
+   event and skips its jobs on the later ones keeps the result of the run that
+   executed. So a check skipped by a later event does not clear an earlier
+   failure; re-run the failed run or push a new commit.
 6. **Required checks** — every entry in `requiredChecks` must have reported on
    the head SHA with conclusion `success`. A check that never ran blocks the
    merge; the CI rollup above cannot do that, since it only judges the checks
